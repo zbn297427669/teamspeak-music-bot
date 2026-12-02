@@ -9,7 +9,9 @@ import { isCapability, BASIC_TIER_CAPABILITIES, type PermissionStore } from "../
 import { extractSessionToken } from "../auth/validateSession.js";
 
 function isValidUsername(v: unknown): v is string {
-  return typeof v === "string" && /^[A-Za-z0-9_\-.]{3,32}$/.test(v);
+  // 【本地改动，非上游】与 src/web/api/session.ts 的同名校验保持一致：
+  // 字符集加 @、长度上限 64，让邮箱能当用户名。上游更新覆盖后需重新打上。
+  return typeof v === "string" && /^[A-Za-z0-9_\-.@]{3,64}$/.test(v);
 }
 
 function isValidPassword(v: unknown): v is string {

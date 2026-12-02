@@ -4,7 +4,7 @@
       <h1>首次使用</h1>
       <p class="auth-hint">创建管理员账号。该账号将拥有 WebUI 的全部权限。</p>
       <label>
-        <span>用户名</span>
+        <span>用户名 (3–64 位，可用邮箱)</span>
         <input v-model="username" type="text" autocomplete="username" autofocus required />
       </label>
       <label>

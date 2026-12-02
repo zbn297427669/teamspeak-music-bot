@@ -32,7 +32,11 @@ function delay(ms: number): Promise<void> {
 }
 
 function isValidUsername(v: unknown): v is string {
-  return typeof v === "string" && /^[A-Za-z0-9_\-.]{3,32}$/.test(v);
+  // 【本地改动，非上游】允许邮箱当用户名：字符集加了 @，长度上限 32 → 64。
+  // 上游只收 [A-Za-z0-9_\-.]{3,32}，邮箱里的 @ 会被拒，而前端把后端的
+  // "invalid username or password" 原样显示，看着像登录错，很难查（owner 2026-12-02 要求改）。
+  // 同一份规则在 src/web/api/users.ts 里还有一份，两处要一起改；上游更新覆盖后需重新打上。
+  return typeof v === "string" && /^[A-Za-z0-9_\-.@]{3,64}$/.test(v);
 }
 
 function isValidPassword(v: unknown): v is string {

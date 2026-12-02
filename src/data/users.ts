@@ -8,7 +8,8 @@ export type UserRole = "admin" | "member" | "guest";
 
 /** Reserved synthetic principal for login-less guest sessions. The username is
  *  non-ASCII so it can never collide with an API-created account (which is
- *  validated against ^[A-Za-z0-9_\-.]{3,32}$). */
+ *  validated against ^[A-Za-z0-9_\-.@]{3,64}$ — 本地改动加了 @，仍全是 ASCII，
+ *  所以「游客」不可能撞车这个前提没变)。 */
 export const GUEST_USER_ID = "__guest__";
 export const GUEST_USERNAME = "游客";
 
