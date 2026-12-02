@@ -391,10 +391,14 @@ export class BotManager extends EventEmitter {
             "Auto-connected saved bot"
           );
         }).catch((err) => {
+          // Boot races the network (tailscale/DNS may not be up yet), so a
+          // failed first connect must not be terminal: hand it to the same
+          // backoff retry the runtime drop path uses.
           this.logger.error(
             { err, botId: saved.id, name: saved.name },
-            "Failed to auto-connect bot (start manually from Settings)"
+            "Failed to auto-connect bot — will keep retrying automatically with backoff"
           );
+          bot.scheduleReconnect(err);
         });
 
         // Stagger connections to avoid overwhelming the TS server

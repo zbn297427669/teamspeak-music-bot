@@ -1,8 +1,9 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { join } from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { BotManager } from "./manager.js";
+import { BotInstance } from "./instance.js";
 import { createDatabase, type BotDatabase } from "../data/database.js";
 import { createPermissionStore } from "../data/permissions.js";
 import { getDefaultConfig, loadConfig, saveConfig, type BotConfig } from "../data/config.js";
@@ -149,5 +150,99 @@ describe("BotManager — spotifyOAuth threading to bot controllers (C3.1)", () =
     expect(bot.getSpotifyController().getOAuth()).toBe(sentinel);
 
     bot.disconnect();
+  });
+});
+
+// --- autoStart first-connect failure → backoff retry -------------------------
+// Boot races tailscale/DNS: a failed autoStart connect used to be log-only and
+// the bot stayed offline until someone pressed Start. It must now hand the
+// failure to BotInstance.scheduleReconnect (the same backoff machinery the
+// runtime drop path uses).
+describe("BotManager.loadSavedBots — autoStart retry", () => {
+  const dirs: string[] = [];
+  let db: BotDatabase | undefined;
+
+  afterEach(() => {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+    db = undefined;
+    for (const d of dirs) {
+      rmSync(d, { recursive: true, force: true });
+    }
+    dirs.length = 0;
+    vi.restoreAllMocks();
+  });
+
+  it("routes a rejected autoStart connect into scheduleReconnect (not log-only)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tsmusicbot-autostart-retry-"));
+    dirs.push(dir);
+    const configPath = join(dir, "config.json");
+    const config = getDefaultConfig();
+    saveConfig(configPath, config);
+    db = createDatabase(":memory:");
+    const permissions = createPermissionStore(db.db);
+    const provider = {} as unknown as MusicProvider;
+    const manager = new BotManager(
+      provider, provider, provider, db, config, stubLogger,
+      {} as unknown as AvatarStore, permissions, configPath,
+    );
+
+    db.saveBotInstance({
+      id: "botA", name: "A", serverAddress: "sh.teamspeak.work", serverPort: 10108,
+      nickname: "A", defaultChannel: "", channelId: "11", channelPassword: "7777",
+      autoStart: true, serverProtocol: "", ts6ApiKey: "", serverPassword: "",
+    });
+
+    // The real connect() flips autoReconnectEnabled before dialing; mirror that
+    // so scheduleReconnect's guard behaves as in production.
+    vi.spyOn(BotInstance.prototype, "connect").mockImplementation(async function (this: any) {
+      this.autoReconnectEnabled = true;
+      throw new Error("ENOTFOUND sh.teamspeak.work");
+    });
+    const retrySpy = vi
+      .spyOn(BotInstance.prototype, "scheduleReconnect")
+      .mockImplementation(() => {});
+
+    await manager.loadSavedBots(); // includes the 1s per-bot stagger
+
+    expect(retrySpy).toHaveBeenCalledTimes(1);
+    // The failure is passed through so a 521 could be recognised, and it is
+    // scheduled on the very bot whose connect failed.
+    expect(retrySpy.mock.calls[0][0]).toBeInstanceOf(Error);
+    expect(retrySpy.mock.instances[0]).toBe(manager.getBot("botA"));
+  });
+
+  it("does not retry a bot whose autoStart is off", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tsmusicbot-autostart-off-"));
+    dirs.push(dir);
+    const configPath = join(dir, "config.json");
+    const config = getDefaultConfig();
+    saveConfig(configPath, config);
+    db = createDatabase(":memory:");
+    const permissions = createPermissionStore(db.db);
+    const provider = {} as unknown as MusicProvider;
+    const manager = new BotManager(
+      provider, provider, provider, db, config, stubLogger,
+      {} as unknown as AvatarStore, permissions, configPath,
+    );
+
+    db.saveBotInstance({
+      id: "botB", name: "B", serverAddress: "h", serverPort: 9987,
+      nickname: "B", defaultChannel: "", channelId: "", channelPassword: "",
+      autoStart: false, serverProtocol: "", ts6ApiKey: "", serverPassword: "",
+    });
+
+    const connectSpy = vi.spyOn(BotInstance.prototype, "connect");
+    const retrySpy = vi
+      .spyOn(BotInstance.prototype, "scheduleReconnect")
+      .mockImplementation(() => {});
+
+    await manager.loadSavedBots();
+
+    expect(connectSpy).not.toHaveBeenCalled();
+    expect(retrySpy).not.toHaveBeenCalled();
   });
 });

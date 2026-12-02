@@ -136,6 +136,11 @@ describe("BotInstance voice-ducking lifecycle integration", () => {
       connected: false,
       lifecycleGeneration: 0,
       idleTimer: null,
+      // Auto-reconnect state that connect() now touches (see instance.ts).
+      autoReconnectEnabled: false,
+      reconnectTimer: null,
+      reconnectDelayMs: 5_000,
+      _cancelReconnect: (BotInstance.prototype as any)._cancelReconnect,
       _cancelIdleTimer: (BotInstance.prototype as any)._cancelIdleTimer,
       tsClient: {
         connect: vi.fn(() => connectPromise),

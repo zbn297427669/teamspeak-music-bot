@@ -79,6 +79,51 @@ const PLAY_MODE_BY_VALUE: Record<string, PlayMode> = {
 // already in flight cannot make another local bot duck during teardown.
 const MANAGED_VOICE_CLIENT_RELEASE_GRACE_MS = 1_000;
 
+/**
+ * Auto-reconnect backoff for unexpected TeamSpeak drops (network death, TS
+ * server restart, this machine rebooting). Starts at 5s, doubles per failed
+ * attempt up to 60s, ±20% jitter, retried forever until a connect succeeds.
+ */
+const RECONNECT_BASE_MS = 5_000;
+const RECONNECT_MAX_MS = 60_000;
+const RECONNECT_JITTER_RATIO = 0.2;
+/**
+ * After a dropped connection the TS server keeps the zombie session alive for
+ * a while and refuses the same identity with error 521 "too many clones
+ * already connected" until it reaps it. Retrying sooner just bounces off the
+ * same refusal, so a 521 forces the next backoff to at least this long.
+ */
+const RECONNECT_CLONE_WAIT_MS = 60_000;
+
+/**
+ * Whether a connect failure is the TS server's transient "521 too many clones
+ * already connected" refusal (old session not reaped yet). Checks the SDK's
+ * ServerError code first, then the wire/server text so wrapped or stringified
+ * forms still match. Distinct from permanent refusals (ban, wrong password),
+ * which the caller keeps retrying at the normal backoff anyway.
+ */
+export function isTooManyClonesError(err: unknown): boolean {
+  let current: unknown = err;
+  // Bounded walk of the cause chain — errors wrap at most a few layers deep.
+  for (let depth = 0; depth < 5 && current; depth++) {
+    const e = current as {
+      code?: unknown;
+      message?: unknown;
+      serverMessage?: unknown;
+      cause?: unknown;
+    };
+    if (e.code === 521) return true;
+    for (const text of [e.message, e.serverMessage]) {
+      if (typeof text !== "string") continue;
+      if (/too many clones/i.test(text)) return true;
+      // TS3 wire form ("id=521") and ServerError's "(code 521)" suffix.
+      if (/\b(?:id=|code )521\b/.test(text)) return true;
+    }
+    current = e.cause;
+  }
+  return false;
+}
+
 /** Fallback message when Spotify audio can't be served (backend unavailable
  *  OR a per-track playTrack failure against a dead/failed sidecar). */
 const SPOTIFY_UNAVAILABLE_MESSAGE =
@@ -241,6 +286,19 @@ export class BotInstance extends EventEmitter {
   private lifecycleGeneration = 0;
   private occupancyRequest = 0;
   private disconnectEmitted = false;
+  /**
+   * True from connect() until an explicit disconnect(). An unexpected "disconnected"
+   * event arms a backoff reconnect only while this is set; every user-initiated
+   * stop path (WebUI stop, stopBot, removeBot, shutdown) goes through disconnect(),
+   * which clears this first — so "the user stopped the bot" never becomes a
+   * background reconnect loop.
+   */
+  private autoReconnectEnabled = false;
+  /** Pending auto-reconnect timer; at most one is ever armed (scheduling is idempotent). */
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Pre-jitter base for the next reconnect attempt (5s→10s→…→60s cap). Reset to
+   *  RECONNECT_BASE_MS on every successful connect. */
+  private reconnectDelayMs = RECONNECT_BASE_MS;
   private voteSkipUsers = new Set<string>();
   private isAdvancing = false;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -576,6 +634,11 @@ export class BotInstance extends EventEmitter {
       this.sweepLocalAudio("disconnected");
       // A lifecycle change must not leave a stale auto-resume armed.
       this.autoPaused = false;
+      // Unexpected drop (network death, TS server restart, kick): arm the
+      // backoff reconnect so the bot recovers on its own. Explicit stop paths
+      // clear autoReconnectEnabled in disconnect() before this event arrives,
+      // so they never schedule anything here.
+      if (this.autoReconnectEnabled) this.scheduleReconnect();
       // Only emit externally once per lifecycle so clients don't see a
       // duplicate "disconnected" after an explicit disconnect() call.
       if (this.disconnectEmitted) return;
@@ -585,6 +648,9 @@ export class BotInstance extends EventEmitter {
 
     this.tsClient.on("connected", () => {
       this.lifecycleGeneration++;
+      // A successful (re)connect ends the backoff cycle — the next drop starts
+      // again from the 5s base.
+      this.reconnectDelayMs = RECONNECT_BASE_MS;
       this._cancelIdleTimer();
       // Fresh connection — clear any stale auto-pause flag from a prior session.
       this.autoPaused = false;
@@ -708,6 +774,12 @@ export class BotInstance extends EventEmitter {
     this.lifecycleGeneration++;
     this._cancelIdleTimer();
     this.disconnectEmitted = false;
+    // From here on, an unexpected drop should self-heal. A failed connect leaves
+    // this set; the caller (manager autoStart retry, or the user via Settings)
+    // decides what happens next. A manual connect also cancels any pending
+    // background retry so the two paths can never double-connect.
+    this.autoReconnectEnabled = true;
+    this._cancelReconnect();
     await this.tsClient.connect();
     const resolvedEndpoint = this.tsClient.getResolvedVoiceEndpoint();
     this.voiceServerScope = {
@@ -740,6 +812,10 @@ export class BotInstance extends EventEmitter {
 
   disconnect(): void {
     this.lifecycleGeneration++;
+    // User-initiated stop (also the teardown path for stopBot/removeBot/shutdown):
+    // never auto-reconnect after this, and drop any pending retry attempt.
+    this.autoReconnectEnabled = false;
+    this._cancelReconnect();
     this._cancelIdleTimer();
     this.voiceDucking.reset(true);
     // Cancel any pending live-queue snapshot before clearing so it can't fire
@@ -767,6 +843,70 @@ export class BotInstance extends EventEmitter {
     // our id from the shared registry, minimizing the window in which another
     // managed bot could mistake our final packet for a human speaker.
     this.unregisterManagedVoiceClient(MANAGED_VOICE_CLIENT_RELEASE_GRACE_MS);
+  }
+
+  /**
+   * Arm one backoff reconnect attempt. Idempotent: a pending timer is never
+   * stacked, and nothing is scheduled while connected or after an explicit
+   * disconnect(). `failure` is the error that ended the previous attempt (or a
+   * failed autoStart connect); a TS 521 "too many clones already connected"
+   * refusal pushes the next attempt out to at least RECONNECT_CLONE_WAIT_MS,
+   * because the server still holds the zombie session until it reaps it.
+   *
+   * Public because the manager routes a failed boot-time autoStart connect
+   * through here — the retry machinery must stay in one place.
+   */
+  scheduleReconnect(failure?: unknown): void {
+    if (!this.autoReconnectEnabled || this.connected || this.reconnectTimer !== null) return;
+    let base = Math.min(this.reconnectDelayMs, RECONNECT_MAX_MS);
+    if (failure !== undefined && isTooManyClonesError(failure)) {
+      base = Math.max(base, RECONNECT_CLONE_WAIT_MS);
+    }
+    // Advance the sequence for the NEXT failure: 5→10→20→40→60→60…
+    this.reconnectDelayMs = Math.min(base * 2, RECONNECT_MAX_MS);
+    // ±20% jitter so a server reboot that dropped every bot does not produce a
+    // synchronised reconnect stampede. Upper bound stays ≤ 60s × 1.2.
+    const jitter = 1 + RECONNECT_JITTER_RATIO * (Math.random() * 2 - 1);
+    const delayMs = Math.round(base * jitter);
+    this.logger.info(
+      { delayMs, nextBaseMs: this.reconnectDelayMs },
+      "Scheduling TeamSpeak reconnect attempt"
+    );
+    this.reconnectTimer = setTimeout(() => {
+      void this._runReconnectAttempt();
+    }, delayMs);
+    // Never hold the process open for a pending retry (the web server keeps it
+    // alive in production; tests and shutdown paths must not hang on this).
+    this.reconnectTimer.unref?.();
+  }
+
+  private _cancelReconnect(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  /**
+   * One reconnect attempt on the backoff schedule. Reuses this bot's existing
+   * tsOptions (host/port/identity/channel live on the TS3Client and are re-joined
+   * by its connect()), so a successful retry lands back in the same channel.
+   * A failed attempt re-arms the next (longer) backoff — the loop only ends on
+   * success or an explicit disconnect().
+   */
+  private async _runReconnectAttempt(): Promise<void> {
+    this.reconnectTimer = null;
+    if (!this.autoReconnectEnabled || this.connected) return;
+    try {
+      await this.connect();
+      this.logger.info("Reconnected to TeamSpeak server");
+    } catch (err) {
+      // The user stopped the bot while the attempt was in flight (disconnect()
+      // also cancels this timer, but the in-flight promise still lands here).
+      if (!this.autoReconnectEnabled) return;
+      this.logger.warn({ err }, "TeamSpeak reconnect failed; will retry with backoff");
+      this.scheduleReconnect(err);
+    }
   }
 
   /** 外部更新 idleTimeoutMinutes（由 API 保存时调用） */
