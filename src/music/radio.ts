@@ -25,6 +25,7 @@ import type {
   SongUrlResult,
 } from "./provider.js";
 import type { Logger } from "../logger.js";
+import { createProxiedFetch, normalizeProxyUrl } from "../net/proxy.js";
 import type { LocalRadioStation } from "./radio-local.js";
 
 /** Mirrors the subset of the Radio Browser station record we consume. */
@@ -228,6 +229,11 @@ export interface RadioProviderOptions {
   mirrors?: string[];
   /** `fetch` injection for tests. */
   fetchImpl?: typeof fetch;
+  /**
+   * 【本地新增】出站代理（`config.radioProxy`，如 `http://127.0.0.1:7897`）。
+   * 设了就只影响电台这一路的目录请求；空/非法值等于直连。
+   */
+  proxy?: string;
   /** Operator-imported stations. They are resolved before the directory is
    *  consulted, so a local station keeps playing even when Radio Browser is
    *  unreachable. */
@@ -240,6 +246,8 @@ export class RadioProvider implements MusicProvider {
   private readonly logger: Logger;
   private readonly mirrors: string[];
   private readonly fetchImpl: typeof fetch;
+  /** 【本地】规范化后的出站代理；空串 = 直连。 */
+  readonly proxy: string;
   private readonly localStations: LocalStationSource | null;
   private readonly cache = new Map<string, { at: number; value: unknown }>();
   private quality = "best";
@@ -251,7 +259,9 @@ export class RadioProvider implements MusicProvider {
   constructor(options: RadioProviderOptions) {
     this.logger = options.logger;
     this.mirrors = options.mirrors?.length ? options.mirrors : MIRRORS;
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    this.proxy = normalizeProxyUrl(options.proxy);
+    this.fetchImpl = options.fetchImpl
+      ?? (this.proxy ? createProxiedFetch(this.proxy) : globalThis.fetch);
     this.localStations = options.localStations ?? null;
   }
 

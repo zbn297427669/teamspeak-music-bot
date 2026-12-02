@@ -23,6 +23,7 @@ import {
   type ParsedStation,
 } from "../../music/radio-local.js";
 import { fetchStreamMetadata } from "../../music/radio-metadata.js";
+import { createProxiedFetch } from "../../net/proxy.js";
 import { isProviderEnabled, type BotConfig } from "../../data/config.js";
 import { authorize } from "../middleware/authorize.js";
 import { requireNotGuest } from "../middleware/requireNotGuest.js";
@@ -137,7 +138,11 @@ export function createRadioRouter(
   const localStore = options.localStore ?? null;
   const cache = new Map<string, CacheEntry>();
   const statusCache = new Map<string, { at: number; value: StationStatusResponse }>();
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  // 【本地】在线探测打的是电台自己的流地址，跟音频走同一个代理才判得准；
+  // 代理地址直接取自 provider，不再单独配一份，免得两处对不上。
+  const radioProxy = radio?.proxy ?? "";
+  const fetchImpl = options.fetchImpl
+    ?? (radioProxy ? createProxiedFetch(radioProxy) : globalThis.fetch);
 
   function unavailable(res: Response): void {
     res.status(503).json({ error: "Radio provider is not available" });
@@ -713,7 +718,10 @@ export function createRadioRouter(
         fetchedAt: new Date().toISOString(),
       };
       if (url?.url) {
-        const meta = await fetchStreamMetadata(url.url, { userAgent: "TSMusicBot" });
+        const meta = await fetchStreamMetadata(url.url, {
+          userAgent: "TSMusicBot",
+          proxy: radioProxy || undefined,
+        });
         if (meta) {
           value = {
             stationId,

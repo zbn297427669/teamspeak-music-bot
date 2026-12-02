@@ -8,6 +8,7 @@ import {
   renameSync,
 } from "node:fs";
 import { dirname } from "node:path";
+import { normalizeProxyUrl } from "../net/proxy.js";
 import type { BotAccess, GuestPermissions } from "./permissions.js";
 import { GUEST_PERMISSION_FLAGS } from "./permissions.js";
 
@@ -187,6 +188,16 @@ export interface BotConfig {
    * back to null.
    */
   defaultPlatform: GateableProvider | null;
+  /**
+   * 【本地新增，非上游】网络电台专用出站代理，例如 `http://127.0.0.1:7897`。
+   *
+   * 只管电台这一路：目录查询（radio-browser 镜像）、在线探测、ICY 曲目信息，
+   * 以及 ffmpeg 拉直播流时给的 `http_proxy`/`https_proxy`。网易云 / QQ / 酷狗
+   * 一律不受影响——它们对境外出口做地区判断，走代理反而放不出歌。
+   *
+   * 空串（默认）= 直连。只接受 http(s):// URL，别的（socks 等）按没配处理。
+   */
+  radioProxy: string;
 }
 
 export function getDefaultConfig(): BotConfig {
@@ -260,6 +271,7 @@ export function getDefaultConfig(): BotConfig {
     },
     enabledProviders: ["netease", "qq", "bilibili", "youtube", "kugou"],
     defaultPlatform: null,
+    radioProxy: "",
   };
 }
 
@@ -414,6 +426,10 @@ export function loadConfig(path: string): BotConfig {
         )
       : defaults.enabledProviders;
 
+    // 【本地新增】电台出站代理：只留合法 http(s) URL，socks / 乱码 / 非字符串
+    // 一律回落直连，别让手改坏的 config.json 把电台整路打死。
+    const radioProxy = normalizeProxyUrl(partial.radioProxy);
+
     // Strict-coerce the two feature flags exactly like spotify.enabled so a
     // hand-edited / legacy / corrupt config.json can never silently enable
     // them (`"yes"`, `1`, `null` → false; only a literal `true` enables).
@@ -493,6 +509,7 @@ export function loadConfig(path: string): BotConfig {
       jellyfin,
       audioQuality,
       enabledProviders,
+      radioProxy,
       savedQueuesEnabled,
       perUserMusicAccounts,
       playKeepsQueue,

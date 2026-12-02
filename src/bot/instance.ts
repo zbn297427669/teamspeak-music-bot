@@ -185,6 +185,27 @@ async function sendTextReply(
   await tsClient.sendTextMessage(text);
 }
 
+/**
+ * 【本地新增】按曲目决定这一路的 ffmpeg 子进程走不走出站代理（`config.radioProxy`）。
+ *
+ * 只有网络电台走代理：直播流大多在境外。国内音源必须显式清空——代理是给子进程的
+ * 环境变量，留着会让下一首网易云/QQ 的歌也从境外出去，那边按出口 IP 判地区，
+ * 直接放不出。
+ *
+ * 写成模块函数而不是私有方法：本仓库不少测试是按字段拼的假 BotInstance（原型方法
+ * 逐个 bind），私有方法在那些对象上根本不存在。同理 player 也常是只带几个方法的
+ * stub，所以这里用可选调用；config 整个缺席也当没配。真正的 AudioPlayer 一定有
+ * 这个方法（src/audio/player.ts 里是实打实的字段）。
+ */
+function applyStreamProxy(
+  player: Pick<AudioPlayer, "setStreamProxy">,
+  song: QueuedSong,
+  config?: { radioProxy?: string },
+): void {
+  const isRadio = song.live === true || song.platform === "radio";
+  player.setStreamProxy?.(isRadio ? (config?.radioProxy || null) : null);
+}
+
 export class BotInstance extends EventEmitter {
   readonly id: string;
   name: string;
@@ -1294,6 +1315,7 @@ export class BotInstance extends EventEmitter {
         // skips EOF detection, seeking and seek-style resume.
         const isLive = song.live === true || song.platform === "radio";
         this.effectiveDuration = isLive ? 0 : (result.trialDuration ?? song.duration);
+        applyStreamProxy(this.player, song, this.config);
         this.player.play(result.url, 0, this.effectiveDuration, isLive);
       }
       song.url = result.url;
@@ -1464,6 +1486,7 @@ export class BotInstance extends EventEmitter {
           state.attempts++;
           song.url = result.url;
           if (playback) playback.url = result.url;
+          applyStreamProxy(this.player, song, this.config);
           this.player.play(result.url, position, duration);
           state.session = this.player.getPlaybackSessionId();
           if (state.pauseRequested) this.player.pause();
@@ -1572,6 +1595,7 @@ export class BotInstance extends EventEmitter {
         "Live stream dropped — reconnecting",
       );
       this.effectiveDuration = 0;
+      applyStreamProxy(this.player, song, this.config);
       this.player.play(url, 0, 0, true);
       state.session = this.player.getPlaybackSessionId();
       if (state.pauseRequested) this.player.pause();

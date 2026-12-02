@@ -708,3 +708,32 @@ describe("loadConfig error handling", () => {
     expect(c.playKeepsQueue).toBe(true);
   });
 });
+
+// 【本地新增】电台出站代理（config.radioProxy）。口径：只留合法 http(s) URL，
+// 其余一律回落直连——手改坏的 config.json 不能把电台整路打死。
+describe("radioProxy config", () => {
+  function loadRadioProxy(raw: unknown) {
+    const dir = mkdtempSync(join(tmpdir(), "tsmb-cfg-"));
+    const p = join(dir, "config.json");
+    writeFileSync(p, JSON.stringify(raw));
+    try {
+      return loadConfig(p).radioProxy;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("缺省是空串（直连）", () => {
+    expect(loadRadioProxy({})).toBe("");
+  });
+  it("保留合法 http(s) 代理，顺手去掉首尾空格", () => {
+    expect(loadRadioProxy({ radioProxy: "http://127.0.0.1:7897" })).toBe("http://127.0.0.1:7897");
+    expect(loadRadioProxy({ radioProxy: "  http://gw:3128  " })).toBe("http://gw:3128");
+  });
+  it("socks / 乱码 / 非字符串一律回落直连", () => {
+    expect(loadRadioProxy({ radioProxy: "socks5://127.0.0.1:1080" })).toBe("");
+    expect(loadRadioProxy({ radioProxy: "不是地址" })).toBe("");
+    expect(loadRadioProxy({ radioProxy: 7897 })).toBe("");
+    expect(loadRadioProxy({ radioProxy: null })).toBe("");
+  });
+});

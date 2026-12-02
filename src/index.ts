@@ -121,7 +121,13 @@ async function main() {
   // (M3U/URL) come from a JSON file next to config.json so they survive
   // restarts and container rebuilds with the rest of the persisted data.
   const radioLocalStore = new LocalRadioStore(LOCAL_RADIO_PATH, logger);
-  const radioProvider = new RadioProvider({ logger, localStations: radioLocalStore });
+  // 【本地】radioProxy 只作用电台这一路（目录、探测、ICY、ffmpeg 拉流），
+  // 空串就是直连；国内音源不受影响。
+  const radioProvider = new RadioProvider({
+    logger,
+    localStations: radioLocalStore,
+    proxy: config.radioProxy,
+  });
 
   // Restore the persisted per-provider audio quality (#125) onto the shared,
   // process-wide providers so a restart keeps the user's choice. setQuality()

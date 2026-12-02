@@ -8,6 +8,7 @@ import { createOpusEncoder, PCM_FRAME_BYTES, type Encoder } from "./encoder.js";
 import type { Readable } from "node:stream";
 import type { Logger } from "../logger.js";
 import { collectFfmpegDiagnostics, type FfmpegDiagnostics } from "./ffmpeg-diagnostics.js";
+import { normalizeProxyUrl } from "../net/proxy.js";
 
 const require = createRequire(import.meta.url);
 const ffmpegPath: string | null = require("ffmpeg-static");
@@ -190,6 +191,35 @@ export type PlayerState = "idle" | "playing" | "paused";
 const FRAME_DURATION_MS = 20;
 
 export class AudioPlayer extends EventEmitter {
+  /**
+   * 【本地新增】下一路 ffmpeg 拉流要用的出站代理（网络电台专用）。
+   *
+   * ffmpeg 自己认 `http_proxy` / `https_proxy` 环境变量，所以代理是给子进程的，
+   * 不动本进程的全局 fetch——网易云 / QQ / 酷狗 的取流请求因此完全不受影响
+   * （它们对境外出口做地区判断，跟着走代理反而放不出歌）。
+   *
+   * 由 BotInstance 在每次 `play()` 前按曲目平台设好；非电台必须传 null 清空，
+   * 否则上一首电台的代理会残留到下一首国内歌上。
+   */
+  private streamProxy: string | null = null;
+
+  setStreamProxy(proxy: string | null): void {
+    this.streamProxy = proxy && normalizeProxyUrl(proxy) ? normalizeProxyUrl(proxy) : null;
+  }
+
+  /** 没配代理时返回 undefined，让 spawn 原样继承本进程环境。 */
+  private ffmpegEnv(): NodeJS.ProcessEnv | undefined {
+    if (!this.streamProxy) return undefined;
+    const proxy = this.streamProxy;
+    return {
+      ...process.env,
+      http_proxy: proxy,
+      https_proxy: proxy,
+      HTTP_PROXY: proxy,
+      HTTPS_PROXY: proxy,
+    };
+  }
+
   private ffmpeg: ChildProcess | null = null;
   private ffmpegDiagnostics: FfmpegDiagnostics | null = null;
   private readonly intentionalCleanup = new WeakSet<ChildProcess>();
@@ -307,7 +337,7 @@ export class AudioPlayer extends EventEmitter {
     const args = buildFfmpegArgs(url, seekSeconds);
 
     const ffmpegBin = getFfmpegCommand();
-    this.ffmpeg = spawn(ffmpegBin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    this.ffmpeg = spawn(ffmpegBin, args, { stdio: ["ignore", "pipe", "pipe"], env: this.ffmpegEnv() });
     const child = this.ffmpeg;
     const diagnostics = collectFfmpegDiagnostics(child.stderr);
     this.ffmpegDiagnostics = diagnostics;
@@ -449,7 +479,7 @@ export class AudioPlayer extends EventEmitter {
 
     const args = buildFfmpegArgs(tempFile, seekSeconds);
     const ffmpegBin = getFfmpegCommand();
-    this.ffmpeg = spawn(ffmpegBin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    this.ffmpeg = spawn(ffmpegBin, args, { stdio: ["ignore", "pipe", "pipe"], env: this.ffmpegEnv() });
     const child = this.ffmpeg;
     const diagnostics = collectFfmpegDiagnostics(child.stderr);
     this.ffmpegDiagnostics = diagnostics;

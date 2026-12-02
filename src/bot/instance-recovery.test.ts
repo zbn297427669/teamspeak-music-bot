@@ -35,6 +35,8 @@ function makeBot() {
   // (a0f0b49..6f165b5). A stub player must expose it too, or the prototype
   // methods throw "setTransportRamp is not a function".
   player.setTransportRamp = vi.fn();
+  // 【本地】电台出站代理：BotInstance 每次 play 前都会调，stub 必须有。
+  player.setStreamProxy = vi.fn();
   player.play = vi.fn((_url: string, position: number) => { player.sessionId++; player.elapsed = position; player.state = "playing"; });
   player.stop = vi.fn(() => { player.sessionId++; player.state = "idle"; });
   const provider = { getSongUrl: vi.fn(async (): Promise<{ url: string } | null> => ({ url: "fresh" })) };

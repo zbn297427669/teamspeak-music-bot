@@ -2172,6 +2172,8 @@ describe("BotInstance trackEnd — stale playback sessions", () => {
     // (a0f0b49..6f165b5). A stub player must expose it too, or the prototype
     // methods throw "setTransportRamp is not a function".
     player.setTransportRamp = vi.fn();
+    // 【本地】电台出站代理：BotInstance 每次 play 前都会调，stub 必须有。
+    player.setStreamProxy = vi.fn();
     player.play = vi.fn(() => { player.sessionId++; player.state = "playing"; });
     const provider = { getSongUrl: vi.fn(async () => ({ url: "fresh" })) };
     const advances: string[] = [];

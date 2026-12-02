@@ -2,6 +2,7 @@ import { Router } from "express";
 import type { BotManager } from "../../bot/manager.js";
 import type { BotConfig, GuestModeConfig, SpotifyConfig, JellyfinConfig, GateableProvider } from "../../data/config.js";
 import { saveConfig, GATEABLE_PROVIDERS } from "../../data/config.js";
+import { normalizeProxyUrl } from "../../net/proxy.js";
 import type { Logger } from "../../logger.js";
 import type { BotDatabase } from "../../data/database.js";
 import type { AvatarStore } from "../../data/avatars.js";
@@ -84,6 +85,7 @@ export function createBotRouter(
       jellyfin: maskedJellyfin(),
       enabledProviders: config.enabledProviders,
       defaultPlatform: config.defaultPlatform,
+      radioProxy: config.radioProxy,
     });
   });
 
@@ -266,6 +268,12 @@ export function createBotRouter(
       }
     }
 
+    // 【本地】电台出站代理：只在请求带了这一项时改，口径与 loadConfig 一致
+    // （非法值 → 空串 = 直连）。ffmpeg 那一侧下次 play() 就生效，不用重启。
+    if ("radioProxy" in req.body) {
+      config.radioProxy = normalizeProxyUrl(req.body.radioProxy);
+    }
+
     saveConfig(configPath, config);
 
     // Hot-apply the (possibly re-pointed) Jellyfin connection to the live
@@ -318,6 +326,7 @@ export function createBotRouter(
       jellyfin: maskedJellyfin(),
       enabledProviders: config.enabledProviders,
       defaultPlatform: config.defaultPlatform,
+      radioProxy: config.radioProxy,
     });
   });
 

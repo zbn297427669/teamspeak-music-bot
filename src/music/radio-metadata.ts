@@ -20,6 +20,7 @@
 import http from "node:http";
 import https from "node:https";
 import { URL } from "node:url";
+import { normalizeProxyUrl, requestThroughProxy } from "../net/proxy.js";
 
 export interface StreamMetadata {
   /** Raw `StreamTitle` value, e.g. "Miles Davis - So What". */
@@ -32,6 +33,11 @@ export interface StreamMetadata {
 export interface FetchMetadataOptions {
   timeoutMs?: number;
   userAgent?: string;
+  /**
+   * 【本地新增】出站代理（`config.radioProxy`）。电台直播流大多在境外，直连拿不到
+   * ICY 曲目信息时，跟着音频一起走同一个代理才一致。空/非法值 = 直连。
+   */
+  proxy?: string;
 }
 
 /** Parse a raw ICY metadata string. Exported for tests. */
@@ -127,9 +133,24 @@ export function fetchStreamMetadata(
       return;
     }
 
-    const transport = url.protocol === "https:" ? https : http;
-    const req = transport.request(
-      url,
+    // 【本地】配了电台出站代理就走同一个代理，没配保持原来的直连。
+    const proxyUrl = normalizeProxyUrl(options.proxy);
+    const open = (
+      opts: https.RequestOptions,
+      cb: (res: http.IncomingMessage) => void,
+    ): http.ClientRequest =>
+      proxyUrl
+        ? requestThroughProxy(
+            url.href,
+            {
+              method: opts.method,
+              headers: opts.headers as http.OutgoingHttpHeaders | undefined,
+              proxyUrl,
+            },
+            cb,
+          )
+        : (url.protocol === "https:" ? https : http).request(url, opts, cb);
+    const req = open(
       {
         method: "GET",
         headers: {

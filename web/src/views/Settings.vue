@@ -389,6 +389,25 @@
           <input v-model="radioEnabledForm" type="checkbox" class="profile-toggle-switch" />
         </label>
 
+        <!-- 【本地】电台出站代理：只作用电台这一路（目录 / 在线检测 / ICY / ffmpeg 拉流）。
+             单独一个框，不跟全局设置混——国内音源必须继续直连。 -->
+        <div class="form-group">
+          <label for="radio-proxy">电台出站代理（留空 = 直连）</label>
+          <input
+            id="radio-proxy"
+            v-model="radioProxyForm"
+            class="input"
+            placeholder="http://127.0.0.1:7897"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <p class="profile-section-hint">
+            只影响电台：目录查询、在线检测、ICY 曲目信息，以及 ffmpeg 拉直播流。网易云 /
+            QQ / 酷狗不受影响（它们按出口 IP 判地区，走代理反而放不出歌）。只支持
+            http(s) 代理；保存后从下一首播流开始生效。
+          </p>
+        </div>
+
         <p class="profile-section-hint">
           电台是直播流：没有固定时长、不能拖动进度、不会自动跳到下一首。暂停后继续会重新连接到当前直播点。
         </p>
@@ -1638,6 +1657,8 @@ const enabledProvidersLoaded = ref(false);
 // Radio is opt-in exactly like Jellyfin: its "enabled" bit is membership in
 // enabledProviders, and it owns no credentials.
 const radioEnabledForm = ref(false);
+// 【本地】电台出站代理（config.radioProxy），空串 = 直连。
+const radioProxyForm = ref('');
 const radioSaving = ref(false);
 const radioMessage = ref('');
 // Its own tone: sharing jellyfin's meant a failed radio save turned a later
@@ -1656,11 +1677,17 @@ async function saveRadio() {
     const others = enabledProviders.value.filter((p) => p !== 'radio');
     const res = await axios.post('/api/bot/settings', {
       enabledProviders: radioEnabledForm.value ? [...others, 'radio'] : others,
+      // 【本地】一起提交出站代理；后端只在字段出现时才改它，空串就是清回直连。
+      radioProxy: radioProxyForm.value.trim(),
     });
     if (Array.isArray(res.data?.enabledProviders)) {
       enabledProviders.value = res.data.enabledProviders;
       radioEnabledForm.value = res.data.enabledProviders.includes('radio');
       store.fetchProviders();
+    }
+    // 后端按 loadConfig 同口径校验过，非法值会退回空串，这里照抄回显。
+    if (res.data && 'radioProxy' in res.data) {
+      radioProxyForm.value = res.data.radioProxy ?? '';
     }
     if (res.data && 'defaultPlatform' in res.data) {
       defaultPlatformForm.value = res.data.defaultPlatform ?? '';
@@ -1708,6 +1735,7 @@ async function saveJellyfin() {
       enabledProviders.value = res.data.enabledProviders;
       jellyfinEnabledForm.value = res.data.enabledProviders.includes('jellyfin');
       radioEnabledForm.value = res.data.enabledProviders.includes('radio');
+      if ('radioProxy' in (res.data ?? {})) radioProxyForm.value = res.data.radioProxy ?? '';
       enabledProvidersLoaded.value = true;
       // Search bar / home sections / FM cards react without a reload.
       store.fetchProviders();
@@ -2057,6 +2085,7 @@ async function loadIdleTimeout() {
       enabledProviders.value = res.data.enabledProviders;
       jellyfinEnabledForm.value = res.data.enabledProviders.includes('jellyfin');
       radioEnabledForm.value = res.data.enabledProviders.includes('radio');
+      if ('radioProxy' in res.data) radioProxyForm.value = res.data.radioProxy ?? '';
       enabledProvidersLoaded.value = true;
     }
     // null (unset) → "" so the select shows "自动（按优先级）".
