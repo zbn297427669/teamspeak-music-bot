@@ -460,6 +460,42 @@ export function createPlayerRouter(
     }
   });
 
+  /**
+   * 【本地新增】播放整份「每日推荐」。
+   *
+   * 每日推荐没有歌单 ID（是 provider 现取的 /recommend/songs），所以没法走
+   * play-playlist，只能单独一条路由；房间过滤和延迟提交队列照抄 play-playlist。
+   */
+  router.post("/:botId/play-daily", authorize({ capability: "player.control", guestFlag: "playCollection" }), async (req, res) => {
+    try {
+      const bot = (req as any).bot;
+      const { platform } = req.body;
+      const provider = scopedProvider(req, bot, platform);
+      if (!provider.getDailyRecommendSongs) {
+        res.json({ ok: false, message: "该音源没有每日推荐" });
+        return;
+      }
+      const songs = await provider.getDailyRecommendSongs();
+      if (songs.length === 0) {
+        res.json({ ok: false, message: "每日推荐是空的（该音源可能需要登录）" });
+        return;
+      }
+
+      const totalCount = songs.length;
+      const queueable = await filterCollectionForRoom(bot, provider.platform, songs);
+      if (queueable.length === 0) {
+        res.json({ ok: false, message: `每日推荐 ${totalCount} 首歌曲均无法播放` });
+        return;
+      }
+
+      res.json(await startCollection(bot, queueable, provider.platform, requesterName(req), totalCount));
+    } catch (err) {
+      const error = musicRequestError(err);
+      logger.error({ err: error }, "play-daily failed");
+      res.status(500).json({ error: error.message });
+    }
+  });
+
   // Play an album by ID — mirrors play-playlist but calls getAlbumSongs
   router.post("/:botId/play-album", authorize({ capability: "player.control", guestFlag: "playCollection" }), async (req, res) => {
     try {

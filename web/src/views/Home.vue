@@ -145,9 +145,23 @@
 
     <!-- 每日推荐 -->
     <section class="section" v-if="dailyAvailable.length > 0">
-      <h2 class="section-title">
+      <h2 class="section-title section-title-daily">
         每日推荐
         <SourceTabs :model-value="dailySourceSafe" @update:model-value="dailySource = $event" :sources="dailyAvailable" />
+        <!-- 【本地】整份每日推荐：这里直接开播，或点进去当歌单看 -->
+        <button
+          v-if="canPlayAll"
+          class="section-play-btn"
+          :disabled="dailyStarting"
+          title="把整份每日推荐排进队列"
+          @click="playDailyAll"
+        >
+          <Icon icon="mdi:play" />
+          {{ dailyStarting ? '排队中…' : '播放全部' }}
+        </button>
+        <RouterLink class="section-more-link" :to="{ name: 'daily', query: { platform: dailySourceSafe } }">
+          查看全部 ›
+        </RouterLink>
       </h2>
       <div class="daily-grid">
         <div
@@ -259,13 +273,27 @@ import { ref, computed, watch, onMounted } from 'vue';
 import { RouterLink } from 'vue-router';
 import { Icon } from '@iconify/vue';
 import { usePlayerStore, type Source } from '../stores/player.js';
+import { useSession } from '../composables/useSession.js';
 import { loadTabSource, saveTabSource } from '../stores/sourceTabs.js';
 import CoverArt from '../components/CoverArt.vue';
 import SourceTabs from '../components/SourceTabs.vue';
 
 const store = usePlayerStore();
+const { can, guestCan } = useSession();
 const USER_PLAYLIST_LIMIT = 20;
 const userPlaylistsExpanded = ref(false);
+
+// 【本地】整份每日推荐开播。权限与「播放整个歌单」一致（issue #103 那套）。
+const canPlayAll = computed(() => can('player.control') || guestCan('playCollection'));
+const dailyStarting = ref(false);
+async function playDailyAll() {
+  dailyStarting.value = true;
+  try {
+    await store.playDaily(dailySourceSafe.value);
+  } finally {
+    dailyStarting.value = false;
+  }
+}
 
 // Server-side source gate (enabledProviders).
 const enabled = (p: string) => store.enabledProviders.includes(p);
@@ -382,6 +410,45 @@ onMounted(() => {
   @media (max-width: 768px) {
     font-size: 18px;
     margin-bottom: 12px;
+  }
+}
+
+/* 【本地】每日推荐标题行上的「播放全部 / 查看全部」，字号跟着标题走 */
+.section-play-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  background: var(--primary, #4f7cff);
+  color: #fff;
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+}
+
+/* 每日推荐标题里东西多（音源切换 + 播放全部 + 查看全部），窄屏让它换行 */
+.section-title-daily {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.section-more-link {
+  font-size: 13px;
+  font-weight: 500;
+  opacity: 0.8;
+  text-decoration: none;
+  margin-left: auto;
+
+  &:hover {
+    opacity: 1;
+    text-decoration: underline;
   }
 }
 

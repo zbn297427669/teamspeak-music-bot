@@ -621,6 +621,21 @@ export const usePlayerStore = defineStore('player', {
       }
     },
 
+    /** 【本地】整份「每日推荐」直接开播（没有歌单 ID，后端现取现排）。 */
+    async playDaily(platform = 'netease') {
+      const botId = this.activeBotId;
+      if (!botId) return;
+      try {
+        const res = await axios.post(`/api/player/${botId}/play-daily`, { platform });
+        if (res.data?.message) {
+          this.notify(res.data.message, res.data.ok === false ? 'error' : 'info');
+        }
+        if (res.data?.ok === true) void this.syncElapsed(botId);
+      } catch (e: any) {
+        this.notify(e?.response?.status === 403 ? '没有权限播放整个每日推荐' : '播放每日推荐失败', 'error');
+      }
+    },
+
     async playAlbum(albumId: string, platform = 'netease') {
       const botId = this.activeBotId;
       if (!botId) return;

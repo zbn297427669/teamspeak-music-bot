@@ -8,6 +8,8 @@ const router = createRouter({
     { path: '/', name: 'home', component: () => import('../views/Home.vue') },
     { path: '/search', name: 'search', component: () => import('../views/Search.vue') },
     { path: '/library', name: 'library', component: () => import('../views/Library.vue') },
+    // 【本地】每日推荐当"虚拟歌单"看：整份列表 + 播放全部
+    { path: '/daily', name: 'daily', component: () => import('../views/DailyPlaylist.vue') },
     {
       path: '/playlist/:id',
       name: 'playlist',
