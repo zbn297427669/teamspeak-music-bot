@@ -132,12 +132,32 @@ export interface BotConfig {
    */
   savedQueuesEnabled: boolean;
   /**
+   * Per-user music accounts (admin-controlled, default false). When on, a web
+   * user who linked their own platform account (Settings → 我的音乐账号) reads
+   * search results, playlists and recommendations through their linked account
+   * or an account assigned by an admin. Room playback uses the shared account.
+   */
+  perUserMusicAccounts: boolean;
+  /**
    * When true, a single-song immediate !play (chat) / play-song (web) inserts
    * after the current track and jumps to it instead of clearing the queue, so
    * the rest of the queue survives and continues afterwards. Default false
    * keeps today's clear-and-play behavior.
    */
   playKeepsQueue: boolean;
+  /**
+   * Extra attempts to re-resolve a playable URL before a track is reported as
+   * unplayable.
+   *
+   * NetEase intermittently answers `url: null` for a song that resolves fine a
+   * second later (upstream risk-control / edge jitter), which users experienced
+   * as "click once → 无法播放（区域/版权限制）, click again → works". Retrying
+   * silently inside one request turns that into a normal play.
+   *
+   * 0 disables retries (fail fast, pre-existing behaviour). Clamped to 0..5 so
+   * a hand-edited config cannot turn every failed track into a long stall.
+   */
+  playUrlRetries: number;
   // Public base URL used when generating share links (e.g. the bot专属链接).
   // Leave empty to use the browser's current origin. Example:
   //   "https://music.example.com" or "http://1.2.3.4:3000"
@@ -192,7 +212,11 @@ export function getDefaultConfig(): BotConfig {
     idleTimeoutMinutes: 0,
     localAudioEnabled: true,
     savedQueuesEnabled: false,
+    perUserMusicAccounts: false,
     playKeepsQueue: false,
+    // Two extra attempts: enough to ride out a transient NetEase hiccup without
+    // making a genuinely unlicensed track feel stuck (~1s of backoff total).
+    playUrlRetries: 2,
     publicUrl: "",
     trustProxy: false,
     guestMode: {
@@ -395,6 +419,19 @@ export function loadConfig(path: string): BotConfig {
     // them (`"yes"`, `1`, `null` → false; only a literal `true` enables).
     const savedQueuesEnabled = partial.savedQueuesEnabled === true;
     const playKeepsQueue = partial.playKeepsQueue === true;
+    // Same strict-coercion rule: a legacy config without the key, or a
+    // hand-edited `"yes"`/`1`, must never turn account isolation on by accident.
+    const perUserMusicAccounts = partial.perUserMusicAccounts === true;
+
+    // Play-URL retry budget. Anything non-numeric (legacy config, `"3"`,
+    // `null`) falls back to the default instead of disabling the retry, because
+    // "no retries" is the surprising outcome here — the feature exists to hide
+    // upstream flakiness from users.
+    const rawRetries = partial.playUrlRetries;
+    const playUrlRetries =
+      typeof rawRetries === "number" && Number.isFinite(rawRetries)
+        ? Math.min(5, Math.max(0, Math.trunc(rawRetries)))
+        : defaults.playUrlRetries;
 
     // Voice ducking is opt-in and the retained-volume percentage is consumed
     // directly by the audio path. Only a plain-object block with correctly
@@ -433,15 +470,15 @@ export function loadConfig(path: string): BotConfig {
         ? (rawDefault as GateableProvider)
         : null;
 
-    // audioQuality → per-provider strings; each field falls back to its default
-    // when missing/blank/non-string (a hand-edited/legacy config must never smuggle
-    // a non-string past the gate — the value is fed straight to provider.setQuality).
+    // Normalize the two numeric QQ bitrates accepted by older settings APIs.
+    // Other missing, blank or non-string qualities use provider defaults.
     const partialAq = (partial.audioQuality ?? {}) as Partial<AudioQualityConfig>;
     const coerceQuality = (v: unknown, fallback: string): string =>
       typeof v === "string" && v.trim() ? v : fallback;
+    const qqQuality: unknown = partialAq.qq;
     const audioQuality: AudioQualityConfig = {
       netease: coerceQuality(partialAq.netease, defaults.audioQuality.netease),
-      qq: coerceQuality(partialAq.qq, defaults.audioQuality.qq),
+      qq: qqQuality === 128 || qqQuality === 320 ? String(qqQuality) : coerceQuality(qqQuality, defaults.audioQuality.qq),
       bilibili: coerceQuality(partialAq.bilibili, defaults.audioQuality.bilibili),
       kugou: coerceQuality(partialAq.kugou, defaults.audioQuality.kugou),
       jellyfin: coerceQuality(partialAq.jellyfin, defaults.audioQuality.jellyfin),
@@ -457,7 +494,9 @@ export function loadConfig(path: string): BotConfig {
       audioQuality,
       enabledProviders,
       savedQueuesEnabled,
+      perUserMusicAccounts,
       playKeepsQueue,
+      playUrlRetries,
       voiceDucking,
       defaultPlatform: defaultPlatformPref,
     };

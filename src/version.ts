@@ -179,3 +179,10 @@ export function formatVersionStamp(info: {
     2,
   )}\n`;
 }
+
+/**
+ * Plain version string for consumers that only want a number (OpenProtocol
+ * discovery reports this). 走本地 resolveAppVersion()，env 覆盖和 version-file
+ * 一并生效；拿不到就回 "unknown"，与上游行为一致。
+ */
+export const APP_VERSION = resolveAppVersion().packageVersion || "unknown";
