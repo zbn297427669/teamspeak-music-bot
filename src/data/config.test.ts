@@ -55,6 +55,34 @@ describe("config", () => {
     });
   });
 
+  it("defaults webHost to loopback", () => {
+    expect(getDefaultConfig().webHost).toBe("127.0.0.1");
+  });
+
+  it("falls back to the loopback webHost when the key is absent", () => {
+    const dir = makeTmpDir();
+    // Mirrors the live data/config.json: webPort + publicUrl, no webHost.
+    const path = join(dir, "legacy-no-webhost.json");
+    writeFileSync(path, JSON.stringify({ webPort: 3000, publicUrl: "" }));
+    const loaded = loadConfig(path);
+    expect(loaded.webPort).toBe(3000);
+    expect(loaded.webHost).toBe("127.0.0.1");
+  });
+
+  it("honors an explicit webHost and sanitizes malformed values", () => {
+    const dir = makeTmpDir();
+    const customPath = join(dir, "custom-webhost.json");
+    writeFileSync(customPath, JSON.stringify({ webHost: " 0.0.0.0 " }));
+    expect(loadConfig(customPath).webHost).toBe("0.0.0.0");
+
+    const badValues: unknown[] = [null, 3000, "", "   ", ["0.0.0.0"]];
+    for (const [i, bad] of badValues.entries()) {
+      const path = join(dir, `bad-webhost-${i}.json`);
+      writeFileSync(path, JSON.stringify({ webHost: bad }));
+      expect(loadConfig(path).webHost).toBe("127.0.0.1");
+    }
+  });
+
   it("fills voiceDucking defaults for legacy and partial configs", () => {
     const dir = makeTmpDir();
     const legacyPath = join(dir, "legacy.json");

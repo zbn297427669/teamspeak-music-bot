@@ -52,6 +52,9 @@ const SESSION_CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
 export interface WebServerOptions {
   port: number;
+  /** Address to bind to (e.g. "127.0.0.1" or "0.0.0.0"). Required so a caller
+   *  can never accidentally fall back to Node's "all interfaces" default. */
+  host: string;
   botManager: BotManager;
   neteaseProvider: MusicProvider;
   qqProvider: MusicProvider;
@@ -361,8 +364,11 @@ export function createWebServer(options: WebServerOptions): WebServer {
   return {
     async start(): Promise<void> {
       return new Promise((resolve) => {
-        server.listen(options.port, () => {
-          logger.info({ port: options.port }, "Web server started");
+        server.listen(options.port, options.host, () => {
+          logger.info(
+            { port: options.port, host: options.host },
+            "Web server started",
+          );
           cleanupTimer = setInterval(() => {
             try {
               sessions.cleanupExpired();

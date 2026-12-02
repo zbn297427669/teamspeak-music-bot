@@ -178,6 +178,7 @@ async function main() {
 
   const webServer = createWebServer({
     port: config.webPort,
+    host: config.webHost,
     botManager,
     neteaseProvider,
     qqProvider,
@@ -199,11 +200,24 @@ async function main() {
   });
   await webServer.start();
 
-  logger.info({ webPort: config.webPort }, "TSMusicBot started");
-  const publicUrl = (config.publicUrl ?? "").trim().replace(/\/+$/, "");
   logger.info(
-    `WebUI: ${publicUrl || `http://localhost:${config.webPort}`}`
+    { webPort: config.webPort, webHost: config.webHost },
+    "TSMusicBot started",
   );
+  const publicUrl = (config.publicUrl ?? "").trim().replace(/\/+$/, "");
+  // Print an address that matches the real bind. A wildcard bind ("0.0.0.0" /
+  // "::") or loopback has no better user-facing name than localhost; bind to a
+  // specific interface address and that address is used instead.
+  let urlHost = "localhost";
+  if (
+    config.webHost !== "127.0.0.1" &&
+    config.webHost !== "0.0.0.0" &&
+    config.webHost !== "::"
+  ) {
+    urlHost = config.webHost.includes(":") ? `[${config.webHost}]` : config.webHost;
+  }
+  const bindNote = publicUrl ? "" : ` (bound to ${config.webHost})`;
+  logger.info(`WebUI: ${publicUrl || `http://${urlHost}:${config.webPort}`}${bindNote}`);
 
   const shutdown = () => {
     logger.info("Shutting down...");

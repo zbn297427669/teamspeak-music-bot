@@ -111,6 +111,12 @@ export function defaultPlatform(config: BotConfig): GateableProvider {
 
 export interface BotConfig {
   webPort: number;
+  /**
+   * Address the WebUI HTTP server binds to. Defaults to loopback so a fresh
+   * install is not reachable from the LAN; set to "0.0.0.0" (or a specific
+   * interface address) to expose it.
+   */
+  webHost: string;
   locale: "zh" | "en";
   theme: "dark" | "light";
   commandPrefix: string;
@@ -203,6 +209,9 @@ export interface BotConfig {
 export function getDefaultConfig(): BotConfig {
   return {
     webPort: 3000,
+    // Loopback by default: the WebUI must never be exposed to the LAN unless
+    // the operator explicitly opts in by setting webHost.
+    webHost: "127.0.0.1",
     locale: "zh",
     theme: "dark",
     commandPrefix: "!",
@@ -430,6 +439,14 @@ export function loadConfig(path: string): BotConfig {
     // 一律回落直连，别让手改坏的 config.json 把电台整路打死。
     const radioProxy = normalizeProxyUrl(partial.radioProxy);
 
+    // WebUI bind address. Missing key (every existing config.json) and any
+    // non-string / blank value fall back to the loopback default — a hand-edited
+    // `null` or `3000` must never make the server bind to something unexpected.
+    const webHost =
+      typeof partial.webHost === "string" && partial.webHost.trim()
+        ? partial.webHost.trim()
+        : defaults.webHost;
+
     // Strict-coerce the two feature flags exactly like spotify.enabled so a
     // hand-edited / legacy / corrupt config.json can never silently enable
     // them (`"yes"`, `1`, `null` → false; only a literal `true` enables).
@@ -503,6 +520,7 @@ export function loadConfig(path: string): BotConfig {
     return {
       ...defaults,
       ...partial,
+      webHost,
       adminGroups,
       guestMode: gm,
       spotify,
