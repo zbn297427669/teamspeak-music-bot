@@ -765,3 +765,41 @@ describe("radioProxy config", () => {
     expect(loadRadioProxy({ radioProxy: null })).toBe("");
   });
 });
+
+// 占用忽略名单（config.ignoreClientsForOccupancy）：旧 config.json 没有该
+// 字段时兼容为 []；非法形状回落默认；数组内只保留去空格后的非空字符串。
+describe("ignoreClientsForOccupancy config", () => {
+  function loadIgnoreClients(raw: unknown) {
+    const dir = mkdtempSync(join(tmpdir(), "tsmb-cfg-"));
+    const p = join(dir, "config.json");
+    writeFileSync(p, JSON.stringify(raw));
+    try {
+      return loadConfig(p).ignoreClientsForOccupancy;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("defaults to [] in a fresh config", () => {
+    expect(getDefaultConfig().ignoreClientsForOccupancy).toEqual([]);
+  });
+  it("legacy config.json without the key loads as [] (compat)", () => {
+    expect(loadIgnoreClients({ autoPauseOnEmpty: true })).toEqual([]);
+  });
+  it("keeps valid string entries, trimming whitespace", () => {
+    expect(loadIgnoreClients({ ignoreClientsForOccupancy: ["uid-1", " MusicBot "] })).toEqual([
+      "uid-1",
+      "MusicBot",
+    ]);
+  });
+  it("drops non-string and blank entries", () => {
+    expect(
+      loadIgnoreClients({ ignoreClientsForOccupancy: ["ok", 42, null, "", "   ", {}] }),
+    ).toEqual(["ok"]);
+  });
+  it("a non-array value falls back to the default [] (no crash)", () => {
+    expect(loadIgnoreClients({ ignoreClientsForOccupancy: "uid-1" })).toEqual([]);
+    expect(loadIgnoreClients({ ignoreClientsForOccupancy: null })).toEqual([]);
+    expect(loadIgnoreClients({ ignoreClientsForOccupancy: { uid: "x" } })).toEqual([]);
+  });
+});

@@ -127,6 +127,14 @@ export interface BotConfig {
   adminGroups: number[];
   autoReturnDelay: number;
   autoPauseOnEmpty: boolean;
+  /**
+   * Clients whose presence should NOT count as a listener for occupancy
+   * detection ("频道无人时自动暂停" + idle disconnect). Each entry matches a
+   * client's UID (exact) or nickname (case-insensitive). Bot connections from
+   * this project are always excluded automatically (ManagedVoiceClientRegistry),
+   * even when not listed here. Default empty — nobody is ignored.
+   */
+  ignoreClientsForOccupancy: string[];
   /** Lower music volume while voice from another client is being received. */
   voiceDucking: VoiceDuckingConfig;
   idleTimeoutMinutes: number;
@@ -225,6 +233,9 @@ export function getDefaultConfig(): BotConfig {
     // command, which is unreliable on some servers (it can time out when other
     // clients are present). Users can opt in from the web UI.
     autoPauseOnEmpty: false,
+    // Nobody is ignored by default. Legacy config.json files without the key
+    // load as [] (loadConfig sanitizes below).
+    ignoreClientsForOccupancy: [],
     voiceDucking: {
       enabled: false,
       volumePercent: 30,
@@ -466,6 +477,17 @@ export function loadConfig(path: string): BotConfig {
         ? Math.min(5, Math.max(0, Math.trunc(rawRetries)))
         : defaults.playUrlRetries;
 
+    // Occupancy ignore list (UID / nickname entries). Legacy config.json
+    // without the key loads as [] ; junk shapes (hand-edited `null`, a bare
+    // string) fall back to the default too, and non-string / blank entries are
+    // dropped — mirrors how adminGroups and guestMode.bots sanitize on load.
+    const ignoreClientsForOccupancy = Array.isArray(partial.ignoreClientsForOccupancy)
+      ? partial.ignoreClientsForOccupancy
+          .filter((v): v is string => typeof v === "string")
+          .map((v) => v.trim())
+          .filter((v) => v.length > 0)
+      : defaults.ignoreClientsForOccupancy;
+
     // Voice ducking is opt-in and the retained-volume percentage is consumed
     // directly by the audio path. Only a plain-object block with correctly
     // typed, finite and in-range fields may override the safe defaults.
@@ -534,6 +556,7 @@ export function loadConfig(path: string): BotConfig {
       playUrlRetries,
       voiceDucking,
       defaultPlatform: defaultPlatformPref,
+      ignoreClientsForOccupancy,
     };
   }
 }

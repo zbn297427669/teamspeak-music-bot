@@ -72,6 +72,7 @@ export function createBotRouter(
     res.json({
       idleTimeoutMinutes: config.idleTimeoutMinutes ?? 0,
       autoPauseOnEmpty: config.autoPauseOnEmpty,
+      ignoreClientsForOccupancy: config.ignoreClientsForOccupancy ?? [],
       voiceDucking: config.voiceDucking,
       localAudioEnabled: config.localAudioEnabled,
       savedQueuesEnabled: config.savedQueuesEnabled,
@@ -95,6 +96,7 @@ export function createBotRouter(
     const {
       idleTimeoutMinutes,
       autoPauseOnEmpty,
+      ignoreClientsForOccupancy,
       localAudioEnabled,
       voiceDucking,
       guestMode,
@@ -106,6 +108,17 @@ export function createBotRouter(
     const hasIdle = idleTimeoutMinutes !== undefined;
     if (hasIdle && (typeof idleTimeoutMinutes !== "number" || idleTimeoutMinutes < 0)) {
       res.status(400).json({ error: "idleTimeoutMinutes must be a non-negative number" });
+      return;
+    }
+
+    // 占用忽略名单（UID / 昵称）：必须是数组，否则 400；数组内的非字符串 /
+    // 空白项直接过滤掉（与 adminGroups 及 loadConfig 的清洗口径一致），
+    // 不整体拒绝请求。省略该字段 = 部分更新，不改动已存名单。
+    const hasIgnoreClients = ignoreClientsForOccupancy !== undefined;
+    if (hasIgnoreClients && !Array.isArray(ignoreClientsForOccupancy)) {
+      res
+        .status(400)
+        .json({ error: "ignoreClientsForOccupancy must be an array of strings" });
       return;
     }
 
@@ -133,6 +146,12 @@ export function createBotRouter(
 
     if (hasIdle) config.idleTimeoutMinutes = idleTimeoutMinutes;
     if (hasAutoPause) config.autoPauseOnEmpty = autoPauseOnEmpty;
+    if (hasIgnoreClients) {
+      config.ignoreClientsForOccupancy = ignoreClientsForOccupancy
+        .filter((v: unknown): v is string => typeof v === "string")
+        .map((v: string) => v.trim())
+        .filter((v: string) => v.length > 0);
+    }
     if (hasLocalAudioEnabled) config.localAudioEnabled = localAudioEnabled;
     if (hasPlayUrlRetries) config.playUrlRetries = playUrlRetries;
     if (hasPerUserMusicAccounts) config.perUserMusicAccounts = perUserMusicAccounts;
@@ -307,12 +326,14 @@ export function createBotRouter(
     for (const bot of botManager.getAllBots()) {
       if (hasIdle) bot.updateIdleTimeout(config.idleTimeoutMinutes);
       if (hasAutoPause) bot.updateAutoPause(config.autoPauseOnEmpty);
+      if (hasIgnoreClients) bot.updateIgnoreClients(config.ignoreClientsForOccupancy);
       if (hasVoiceDucking) bot.updateVoiceDucking(config.voiceDucking);
     }
 
     res.json({
       idleTimeoutMinutes: config.idleTimeoutMinutes ?? 0,
       autoPauseOnEmpty: config.autoPauseOnEmpty,
+      ignoreClientsForOccupancy: config.ignoreClientsForOccupancy ?? [],
       voiceDucking: config.voiceDucking,
       localAudioEnabled: config.localAudioEnabled,
       savedQueuesEnabled: config.savedQueuesEnabled,

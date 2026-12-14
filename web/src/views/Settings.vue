@@ -936,6 +936,27 @@
         />
       </label>
 
+      <div class="setting-row">
+        <div class="setting-label">
+          <Icon icon="mdi:account-off-outline" class="setting-icon" />
+          <div>
+            <div>占用忽略名单</div>
+            <div style="font-size:12px; opacity:0.6; margin-top:2px">
+              列出的客户端不计入「无人时自动暂停」和闲置检测的听众：每行一个 UID 或昵称（昵称不区分大小写）。本项目的机器人实例即使不列出也会自动排除。
+            </div>
+          </div>
+        </div>
+        <textarea
+          v-model="ignoreClientsText"
+          class="textarea"
+          rows="4"
+          placeholder="每行一个 UID 或昵称"
+        />
+        <div style="margin-top:8px; text-align:right">
+          <button class="btn-primary" @click="saveIgnoreClients">保存</button>
+        </div>
+      </div>
+
       <label class="profile-toggle behavior-toggle">
         <div class="profile-toggle-text">
           <div class="profile-toggle-label">语音闪避</div>
@@ -2017,6 +2038,8 @@ async function savePrefix() {
 const idleTimeout = ref(0);
 // Defaults OFF to match the backend default (config.ts getDefaultConfig).
 const autoPauseOnEmpty = ref(false);
+// 占用忽略名单：每行一个 UID / 昵称，保存时按行拆分、去空白、去空行。
+const ignoreClientsText = ref('');
 // Voice ducking defaults OFF and retains 30% of the configured player volume.
 const voiceDuckingEnabled = ref(false);
 const voiceDuckingVolumePercent = ref(30);
@@ -2065,6 +2088,9 @@ async function loadIdleTimeout() {
     const res = await axios.get('/api/bot/settings');
     idleTimeout.value = res.data.idleTimeoutMinutes ?? 0;
     autoPauseOnEmpty.value = res.data.autoPauseOnEmpty ?? false;
+    ignoreClientsText.value = Array.isArray(res.data.ignoreClientsForOccupancy)
+      ? res.data.ignoreClientsForOccupancy.join('\n')
+      : '';
     // A later save owns the state. Do not let an older GET response overwrite
     // it if this loader is ever re-entered while a POST is in flight.
     if (voiceDuckingLoadRevision === voiceDuckingRequestRevision) {
@@ -2107,6 +2133,19 @@ async function saveIdleTimeout() {
 async function saveAutoPause() {
   try {
     await axios.post('/api/bot/settings', { autoPauseOnEmpty: autoPauseOnEmpty.value });
+  } catch { /* ignore */ }
+}
+
+async function saveIgnoreClients() {
+  const entries = ignoreClientsText.value
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  try {
+    const res = await axios.post('/api/bot/settings', { ignoreClientsForOccupancy: entries });
+    // Echo the server-sanitized list back so the textarea shows exactly what
+    // was stored (trimmed entries, blank lines dropped).
+    ignoreClientsText.value = (res.data.ignoreClientsForOccupancy ?? entries).join('\n');
   } catch { /* ignore */ }
 }
 

@@ -27,12 +27,16 @@ function makeFakeBot() {
   return {
     idleTimeoutCalls: [] as number[],
     autoPauseCalls: [] as boolean[],
+    ignoreClientsCalls: [] as string[][],
     voiceDuckingCalls: [] as VoiceDuckingConfig[],
     updateIdleTimeout(minutes: number) {
       this.idleTimeoutCalls.push(minutes);
     },
     updateAutoPause(enabled: boolean) {
       this.autoPauseCalls.push(enabled);
+    },
+    updateIgnoreClients(list: string[]) {
+      this.ignoreClientsCalls.push([...list]);
     },
     updateVoiceDucking(settings: VoiceDuckingConfig) {
       this.voiceDuckingCalls.push({ ...settings });
@@ -97,6 +101,12 @@ describe("bot router /settings", () => {
     const res = await request(app).get("/api/bot/settings").set("Cookie", cookie);
     expect(res.status).toBe(200);
     expect(res.body.voiceDucking).toEqual({ enabled: false, volumePercent: 30 });
+  });
+
+  it("GET /settings includes ignoreClientsForOccupancy (default [])", async () => {
+    const res = await request(app).get("/api/bot/settings").set("Cookie", cookie);
+    expect(res.status).toBe(200);
+    expect(res.body.ignoreClientsForOccupancy).toEqual([]);
   });
 
   it("POST /settings safely partial-merges, persists and hot-applies voiceDucking", async () => {
@@ -165,6 +175,67 @@ describe("bot router /settings", () => {
     // follow-up GET reflects the new value
     const followUp = await request(app).get("/api/bot/settings").set("Cookie", cookie);
     expect(followUp.body.autoPauseOnEmpty).toBe(false);
+  });
+
+  it("POST /settings with ignoreClientsForOccupancy persists, echoes and hot-applies to bots", async () => {
+    const res = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      // blanks / non-strings / untrimmed entries are sanitized like loadConfig does
+      .send({ ignoreClientsForOccupancy: ["uid-radio", "  MusicBot  ", "", 42, null] });
+    expect(res.status).toBe(200);
+
+    expect(config.ignoreClientsForOccupancy).toEqual(["uid-radio", "MusicBot"]);
+    expect(res.body.ignoreClientsForOccupancy).toEqual(["uid-radio", "MusicBot"]);
+
+    for (const bot of fakeBots) {
+      expect(bot.ignoreClientsCalls).toEqual([["uid-radio", "MusicBot"]]);
+    }
+
+    const persisted = JSON.parse(readFileSync(configPath, "utf-8"));
+    expect(persisted.ignoreClientsForOccupancy).toEqual(["uid-radio", "MusicBot"]);
+
+    const followUp = await request(app).get("/api/bot/settings").set("Cookie", cookie);
+    expect(followUp.body.ignoreClientsForOccupancy).toEqual(["uid-radio", "MusicBot"]);
+  });
+
+  it("POST /settings rejects a non-array ignoreClientsForOccupancy with 400", async () => {
+    const res = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ ignoreClientsForOccupancy: "uid-radio" });
+    expect(res.status).toBe(400);
+    expect(config.ignoreClientsForOccupancy).toEqual([]);
+    for (const bot of fakeBots) {
+      expect(bot.ignoreClientsCalls).toEqual([]);
+    }
+  });
+
+  it("POST /settings without ignoreClientsForOccupancy leaves it untouched (partial update)", async () => {
+    config.ignoreClientsForOccupancy = ["keep-me"];
+    const res = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ autoPauseOnEmpty: false });
+    expect(res.status).toBe(200);
+    expect(config.ignoreClientsForOccupancy).toEqual(["keep-me"]);
+    expect(res.body.ignoreClientsForOccupancy).toEqual(["keep-me"]);
+    for (const bot of fakeBots) {
+      expect(bot.ignoreClientsCalls).toEqual([]);
+    }
+  });
+
+  it("POST /settings with an empty ignoreClientsForOccupancy clears the list", async () => {
+    config.ignoreClientsForOccupancy = ["old-entry"];
+    const res = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ ignoreClientsForOccupancy: [] });
+    expect(res.status).toBe(200);
+    expect(config.ignoreClientsForOccupancy).toEqual([]);
+    for (const bot of fakeBots) {
+      expect(bot.ignoreClientsCalls).toEqual([[]]);
+    }
   });
 
   it("POST /settings still handles idleTimeoutMinutes (no regression)", async () => {

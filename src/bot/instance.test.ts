@@ -1077,6 +1077,132 @@ describe("BotInstance.handleOccupancy — spotify auto-pause delegation (C4)", (
   });
 });
 
+// --- Occupancy ignore list (config.ignoreClientsForOccupancy) -------------
+// refreshOccupancy must count only real listeners: the bot itself, clients on
+// the operator's ignore list and this process's other bot instances (shared
+// ManagedVoiceClientRegistry) are all excluded — while an EMPTY clientlist
+// result stays "unknown" (no action) instead of a false pause.
+describe("BotInstance.refreshOccupancy — ignore-list filtering", () => {
+  const refreshOccupancy = (BotInstance.prototype as any).refreshOccupancy as (
+    this: any,
+  ) => Promise<void>;
+
+  function makeRefreshCtx(
+    clients: Array<{ id: number; uid?: string; nickname?: string }>,
+    opts: { ignoreList?: string[]; managedUids?: string[] } = {},
+  ) {
+    const managed = new Set(opts.managedUids ?? []);
+    return {
+      connected: true,
+      occupancyRequest: 0,
+      lifecycleGeneration: 0,
+      tsClient: {
+        getClientsInChannel: vi.fn(async () => clients),
+        getClientId: () => 1,
+      },
+      config: { ignoreClientsForOccupancy: opts.ignoreList ?? [] },
+      managedVoiceClients: {
+        hasClientUid: (uid: string | undefined) => !!uid && managed.has(uid),
+      },
+      handleOccupancy: vi.fn(),
+    } as any;
+  }
+
+  const SELF = { id: 1, uid: "self-uid", nickname: "MusicBot" };
+
+  it("does nothing when the clientlist query failed (empty list → unknown)", async () => {
+    const ctx = makeRefreshCtx([]);
+    await refreshOccupancy.call(ctx);
+    expect(ctx.handleOccupancy).not.toHaveBeenCalled();
+  });
+
+  it("pauses (userCount 0) when only ignored clients remain", async () => {
+    const ctx = makeRefreshCtx(
+      [SELF, { id: 2, uid: "u-radio", nickname: "RadioBot" }],
+      { ignoreList: ["radiobot"] },
+    );
+    await refreshOccupancy.call(ctx);
+    expect(ctx.handleOccupancy).toHaveBeenCalledTimes(1);
+    expect(ctx.handleOccupancy).toHaveBeenCalledWith(0);
+  });
+
+  it("excludes this process's other bot instances (managed uids)", async () => {
+    const ctx = makeRefreshCtx(
+      [SELF, { id: 2, uid: "sister-uid", nickname: "MusicBot #2" }],
+      { managedUids: ["self-uid", "sister-uid"] },
+    );
+    await refreshOccupancy.call(ctx);
+    expect(ctx.handleOccupancy).toHaveBeenCalledWith(0);
+  });
+
+  it("excludes the bot itself by client id even without a managed uid", async () => {
+    const ctx = makeRefreshCtx([SELF, { id: 2, uid: "u2", nickname: "Listener" }]);
+    await refreshOccupancy.call(ctx);
+    expect(ctx.handleOccupancy).toHaveBeenCalledWith(1);
+  });
+
+  it("still counts real listeners alongside ignored ones", async () => {
+    const ctx = makeRefreshCtx(
+      [
+        SELF,
+        { id: 2, uid: "u-radio", nickname: "RadioBot" },
+        { id: 3, uid: "u3", nickname: "Listener" },
+      ],
+      { ignoreList: ["u-radio"] },
+    );
+    await refreshOccupancy.call(ctx);
+    expect(ctx.handleOccupancy).toHaveBeenCalledWith(1);
+  });
+
+  it("treats a missing ignore list as empty (legacy hand-built config)", async () => {
+    const ctx = makeRefreshCtx([SELF, { id: 2, uid: "u2", nickname: "Listener" }]);
+    delete ctx.config.ignoreClientsForOccupancy;
+    await refreshOccupancy.call(ctx);
+    expect(ctx.handleOccupancy).toHaveBeenCalledWith(1);
+  });
+});
+
+describe("BotInstance._presenceIsListener — auto-resume gating", () => {
+  const presenceIsListener = (BotInstance.prototype as any)._presenceIsListener as (
+    this: any,
+    event: { id?: number; nickname?: string; uid?: string },
+  ) => boolean;
+
+  function makePresenceCtx(opts: { ignoreList?: string[]; managedUids?: string[] } = {}) {
+    const managed = new Set(opts.managedUids ?? []);
+    return {
+      voiceServerScope: { host: "ts.example.com", voicePort: 9980 },
+      managedVoiceClients: {
+        has: (_scope: unknown, clientId: number) => clientId === 42,
+        hasClientUid: (uid: string | undefined) => !!uid && managed.has(uid),
+      },
+      config: { ignoreClientsForOccupancy: opts.ignoreList ?? [] },
+    } as any;
+  }
+
+  it("counts a plain listener", () => {
+    const ctx = makePresenceCtx();
+    expect(presenceIsListener.call(ctx, { id: 7, uid: "u7", nickname: "Human" })).toBe(true);
+  });
+
+  it("does not count an ignore-list hit (by nickname or uid)", () => {
+    const ctx = makePresenceCtx({ ignoreList: ["Radiobot", "u-radio"] });
+    expect(presenceIsListener.call(ctx, { id: 2, uid: "x", nickname: "RadioBot" })).toBe(false);
+    expect(presenceIsListener.call(ctx, { id: 3, uid: "u-radio" })).toBe(false);
+  });
+
+  it("does not count managed bot connections (uid or scope+clientId)", () => {
+    const ctx = makePresenceCtx({ managedUids: ["sister-uid"] });
+    expect(presenceIsListener.call(ctx, { id: 9, uid: "sister-uid" })).toBe(false);
+    expect(presenceIsListener.call(ctx, { id: 42, uid: "unknown-uid" })).toBe(false);
+  });
+
+  it("counts an unidentifiable client (no uid/nickname, unknown id) as a listener", () => {
+    const ctx = makePresenceCtx();
+    expect(presenceIsListener.call(ctx, { id: 8 })).toBe(true);
+  });
+});
+
 describe("BotInstance.seek — spotify routing (C4)", () => {
   function makeSeekCtx(currentPlatform: string) {
     return {
@@ -2466,6 +2592,9 @@ describe("BotInstance — OpenProtocol & command routing", () => {
       emit: vi.fn(),
       refreshOccupancy: vi.fn(async () => {}),
       _resumeIfReturning: vi.fn(),
+      // The clientMoved handler gates the resume through this helper; this
+      // test only asserts openProtocol wiring, so let every arrival count.
+      _presenceIsListener: vi.fn(() => true),
       profileManager: { onChannelMoved: vi.fn(async () => {}) },
       logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     } as Record<string, any>;

@@ -40,8 +40,9 @@ import type { JellyfinPlaybackReporter } from "../music/jellyfin.js";
 import { BotProfileManager } from "./profile.js";
 import type { AvatarStore } from "../data/avatars.js";
 import {
+  countOccupancyListeners,
   decideOccupancyAction,
-  occupancyFromClientList,
+  isIgnoredForOccupancy,
   shouldResumeOnReturn,
 } from "./auto-pause.js";
 import { isSpotifyUri } from "../music/spotify/webapi.js";
@@ -675,10 +676,17 @@ export class BotInstance extends EventEmitter {
     //
     // Enter and move events can confirm a listener's arrival even if the
     // occupancy query fails. Only arrivals in this channel can resume playback.
-    this.tsClient.on("clientEnter", (event: { id: number; channelID: bigint }) => {
-      this._resumeIfReturning(event.id, event.channelID);
-      void this.refreshOccupancy();
-    });
+    // An arrival that is on the operator's ignore list (or another bot
+    // connection of this process) does NOT resume — it is not a listener.
+    this.tsClient.on(
+      "clientEnter",
+      (event: { id: number; channelID: bigint; nickname?: string; uid?: string }) => {
+        if (this._presenceIsListener(event)) {
+          this._resumeIfReturning(event.id, event.channelID);
+        }
+        void this.refreshOccupancy();
+      },
+    );
     this.tsClient.on("clientLeave", (event: { id: number }) => {
       this.voiceDucking.removeSpeaker(event.id);
       void this.refreshOccupancy();
@@ -696,7 +704,12 @@ export class BotInstance extends EventEmitter {
         this.openProtocol?.scheduleAnnounce();
       } else {
         this.voiceDucking.removeSpeaker(event.id);
-        this._resumeIfReturning(event.id, event.targetChannelID);
+        // Move events carry no uid/nickname, so the ignore-list half of the
+        // check cannot apply here; managed bot connections (our own multi-
+        // instance) are still excluded via the scope+clientId registry.
+        if (this._presenceIsListener(event)) {
+          this._resumeIfReturning(event.id, event.targetChannelID);
+        }
       }
       void this.refreshOccupancy();
     });
@@ -742,6 +755,30 @@ export class BotInstance extends EventEmitter {
     }
   }
 
+  /**
+   * Whether a channel-presence push (clientEnter / clientMoved) represents an
+   * arrival that should be allowed to trigger the auto-resume.
+   *
+   * Clients that never count as listeners for occupancy must not revive an
+   * auto-pause either — otherwise an ignored arrival would play for up to 30s
+   * until the next poll pauses it again:
+   *  - managed bot connections of this process (multi-instance "keeping each
+   *    other company"), matched by stable uid and, for events without one
+   *    (clientMoved), by scope+clientId;
+   *  - clients on the operator's ignore list (config.ignoreClientsForOccupancy),
+   *    matched by uid / nickname — only where the event actually carries them.
+   * A client we cannot identify at all defaults to counting as a listener:
+   * resuming is the safe direction and the 30s poll corrects any mistake.
+   */
+  private _presenceIsListener(event: { id?: number; nickname?: string; uid?: string }): boolean {
+    const clientId = Number(event.id);
+    if (Number.isSafeInteger(clientId) && clientId > 0) {
+      if (this.managedVoiceClients.has(this.voiceServerScope, clientId)) return false;
+    }
+    if (this.managedVoiceClients.hasClientUid(event.uid)) return false;
+    return !isIgnoredForOccupancy(event, this.config.ignoreClientsForOccupancy ?? []);
+  }
+
   /** Resume an automatic pause after a listener arrives in the bot's channel. */
   private _resumeIfReturning(listenerId: number, channelId: bigint): void {
     if (!this.connected || listenerId <= 0 || listenerId === this.tsClient.getClientId() ||
@@ -763,7 +800,15 @@ export class BotInstance extends EventEmitter {
       // A 0-length result means the clientlist query failed (the bot is always
       // in its own channel) — occupancy is unknown, so don't act. Acting on it
       // would mis-read it as "empty" and falsely auto-pause / idle-disconnect.
-      const userCount = occupancyFromClientList(clients.length);
+      // Beyond that raw-query rule the count excludes the bot itself, the
+      // operator's ignore list (config.ignoreClientsForOccupancy) and this
+      // process's other bot instances — a non-empty list whose every client is
+      // excluded is a real 0 and DOES pause (see countOccupancyListeners).
+      const userCount = countOccupancyListeners(clients, {
+        selfClientId: client.getClientId(),
+        ignoreList: this.config.ignoreClientsForOccupancy,
+        isManagedUid: (uid) => this.managedVoiceClients.hasClientUid(uid),
+      });
       if (userCount !== null) this.handleOccupancy(userCount);
     } catch {
       // ignore — the 30s poll is the fallback
@@ -933,6 +978,15 @@ export class BotInstance extends EventEmitter {
   updateVoiceDucking(settings: VoiceDuckingConfig): void {
     this.config.voiceDucking = { ...settings };
     this.voiceDucking.updateSettings(settings);
+  }
+
+  /**
+   * 外部更新 ignoreClientsForOccupancy（由 API 保存时调用）。新名单改变了
+   * "谁算听众"，立即重估一次占用，不必等下一个事件 / 30 秒轮询。
+   */
+  updateIgnoreClients(list: string[]): void {
+    this.config.ignoreClientsForOccupancy = [...list];
+    void this.refreshOccupancy();
   }
 
   private _startIdlePoller(): void {

@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
 import {
+  countOccupancyListeners,
   decideOccupancyAction,
+  isIgnoredForOccupancy,
   occupancyFromClientList,
   shouldResumeOnReturn,
 } from "./auto-pause.js";
@@ -69,5 +71,112 @@ describe("shouldResumeOnReturn (event-driven auto-resume)", () => {
   it("does nothing when idle (nothing to resume)", () => {
     expect(shouldResumeOnReturn(true, "idle")).toBe(false);
     expect(shouldResumeOnReturn(false, "idle")).toBe(false);
+  });
+});
+
+describe("isIgnoredForOccupancy (ignore-list matching)", () => {
+  it("matches a UID exactly", () => {
+    expect(isIgnoredForOccupancy({ uid: "uid-bot-1" }, ["uid-bot-1"])).toBe(true);
+  });
+  it("does NOT match UIDs case-insensitively (UIDs are case-sensitive)", () => {
+    expect(isIgnoredForOccupancy({ uid: "uid-bot-1" }, ["UID-BOT-1"])).toBe(false);
+  });
+  it("matches nicknames case-insensitively", () => {
+    expect(isIgnoredForOccupancy({ nickname: "MusicBot" }, ["musicbot"])).toBe(true);
+    expect(isIgnoredForOccupancy({ nickname: "musicbot" }, ["MUSICBOT"])).toBe(true);
+    expect(isIgnoredForOccupancy({ nickname: "MusicBot" }, ["MusicBot"])).toBe(true);
+  });
+  it("matches a nickname even when the client also has a UID", () => {
+    expect(isIgnoredForOccupancy({ uid: "u1", nickname: "DJ Bob" }, ["dj bob"])).toBe(true);
+  });
+  it("does not substring-match nicknames", () => {
+    expect(isIgnoredForOccupancy({ nickname: "MusicBotFan" }, ["musicbot"])).toBe(false);
+  });
+  it("tolerates surrounding whitespace in entries and nicknames", () => {
+    expect(isIgnoredForOccupancy({ nickname: " MusicBot " }, ["  musicbot  "])).toBe(true);
+    expect(isIgnoredForOccupancy({ uid: " u1 " }, ["u1"])).toBe(true);
+  });
+  it("blank / whitespace-only entries never match", () => {
+    expect(isIgnoredForOccupancy({ uid: "u1", nickname: "n" }, ["", "   "])).toBe(false);
+  });
+  it("a client without uid or nickname is never matched", () => {
+    expect(isIgnoredForOccupancy({}, ["u1", "someone"])).toBe(false);
+  });
+  it("an empty list ignores nobody", () => {
+    expect(isIgnoredForOccupancy({ uid: "u1", nickname: "n" }, [])).toBe(false);
+  });
+});
+
+describe("countOccupancyListeners (filtered occupancy count)", () => {
+  const managed = new Set(["self-uid", "sister-instance-uid"]);
+  const isManagedUid = (uid: string | undefined) => !!uid && managed.has(uid);
+
+  it("returns null when the raw list is empty (query failed → unknown, never 'empty channel')", () => {
+    expect(countOccupancyListeners([], { selfClientId: 1 })).toBeNull();
+    expect(countOccupancyListeners([])).toBeNull();
+  });
+  it("counts every client when no filters are given", () => {
+    const clients = [
+      { id: 1, uid: "self-uid", nickname: "Bot" },
+      { id: 2, uid: "u2", nickname: "Listener" },
+    ];
+    expect(countOccupancyListeners(clients)).toBe(2);
+  });
+  it("excludes the bot itself by client id", () => {
+    const clients = [
+      { id: 1, uid: "whatever", nickname: "Bot" },
+      { id: 2, uid: "u2", nickname: "Listener" },
+    ];
+    expect(countOccupancyListeners(clients, { selfClientId: 1 })).toBe(1);
+  });
+  it("excludes managed bot uids (other instances of this project)", () => {
+    const clients = [
+      { id: 1, uid: "self-uid", nickname: "Bot" },
+      { id: 2, uid: "sister-instance-uid", nickname: "TSMusicBot #2" },
+      { id: 3, uid: "u3", nickname: "Listener" },
+    ];
+    expect(
+      countOccupancyListeners(clients, { selfClientId: 1, isManagedUid }),
+    ).toBe(1);
+  });
+  it("excludes ignore-list hits (uid or nickname)", () => {
+    const clients = [
+      { id: 1, uid: "self-uid", nickname: "Bot" },
+      { id: 2, uid: "u-radio", nickname: "RadioBot" },
+      { id: 3, uid: "u3", nickname: "someone-else" },
+      { id: 4, uid: "u4", nickname: "Listener" },
+    ];
+    expect(
+      countOccupancyListeners(clients, {
+        selfClientId: 1,
+        ignoreList: ["u-radio", "Someone-Else"],
+      }),
+    ).toBe(1);
+  });
+  it("returns 0 (not null) when a non-empty list is fully filtered — the channel IS empty", () => {
+    // This is the point of the feature: only bots (self / managed / ignored)
+    // in the channel → userCount 0 → auto-pause fires.
+    const clients = [
+      { id: 1, uid: "self-uid", nickname: "Bot" },
+      { id: 2, uid: "sister-instance-uid", nickname: "TSMusicBot #2" },
+      { id: 3, uid: "u3", nickname: "RadioBot" },
+    ];
+    expect(
+      countOccupancyListeners(clients, {
+        selfClientId: 1,
+        ignoreList: ["radiobot"],
+        isManagedUid,
+      }),
+    ).toBe(0);
+  });
+  it("keeps counting clients that carry no uid (nickname-only matching still works)", () => {
+    const clients = [
+      { id: 1, nickname: "Bot" },
+      { id: 2, nickname: "Listener" },
+    ];
+    expect(countOccupancyListeners(clients, { selfClientId: 1 })).toBe(1);
+    expect(
+      countOccupancyListeners(clients, { selfClientId: 1, ignoreList: ["LISTENER"] }),
+    ).toBe(0);
   });
 });
