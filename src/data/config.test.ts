@@ -10,7 +10,7 @@ import {
   renameSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { getDefaultConfig, loadConfig, saveConfig, migrateLegacyConfig, defaultPlatform, DEFAULT_VOICE_DUCKING } from "./config.js";
+import { getDefaultConfig, loadConfig, saveConfig, migrateLegacyConfig, defaultPlatform, DEFAULT_VOICE_DUCKING, DEFAULT_KEEP_WARM_MINUTES } from "./config.js";
 
 // Wrap the fs functions config.ts uses in call-through spies so the atomic-write
 // and transient-read-error paths can be observed/forced. Everything else (mkdtemp,
@@ -871,5 +871,60 @@ describe("ignoreClientsForOccupancy config", () => {
     expect(loadIgnoreClients({ ignoreClientsForOccupancy: "uid-1" })).toEqual([]);
     expect(loadIgnoreClients({ ignoreClientsForOccupancy: null })).toEqual([]);
     expect(loadIgnoreClients({ ignoreClientsForOccupancy: { uid: "x" } })).toEqual([]);
+  });
+});
+
+// --- Keep-warm grace minutes (config.keepWarmMinutes) ---------------------
+describe("keep-warm config", () => {
+  function loadKeepWarm(raw: unknown): number {
+    const dir = mkdtempSync(join(tmpdir(), "tsmb-kw-"));
+    const p = join(dir, "config.json");
+    writeFileSync(p, JSON.stringify(raw));
+    try {
+      return loadConfig(p).keepWarmMinutes;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("defaults to 10 minutes", () => {
+    expect(DEFAULT_KEEP_WARM_MINUTES).toBe(10);
+    expect(getDefaultConfig().keepWarmMinutes).toBe(10);
+    // A config file with no mention of the key (every pre-existing install)
+    // loads as the default — the feature is on out of the box.
+    expect(loadKeepWarm({ autoPauseOnEmpty: true })).toBe(10);
+    expect(loadKeepWarm({})).toBe(10);
+  });
+
+  it("keeps valid values, including 0 (off) and fractional minutes", () => {
+    expect(loadKeepWarm({ keepWarmMinutes: 0 })).toBe(0);
+    expect(loadKeepWarm({ keepWarmMinutes: 1 })).toBe(1);
+    expect(loadKeepWarm({ keepWarmMinutes: 30 })).toBe(30);
+    expect(loadKeepWarm({ keepWarmMinutes: 2.5 })).toBe(2.5);
+  });
+
+  it("clamps a negative value to 0 (off) — the safe direction", () => {
+    expect(loadKeepWarm({ keepWarmMinutes: -5 })).toBe(0);
+    expect(loadKeepWarm({ keepWarmMinutes: -0.5 })).toBe(0);
+  });
+
+  it("falls back to the default for malformed values", () => {
+    expect(loadKeepWarm({ keepWarmMinutes: "10" })).toBe(10);
+    expect(loadKeepWarm({ keepWarmMinutes: null })).toBe(10); // JSON cannot carry NaN; it serializes to null
+    expect(loadKeepWarm({ keepWarmMinutes: { v: 10 } })).toBe(10);
+    expect(loadKeepWarm({ keepWarmMinutes: [10] })).toBe(10);
+  });
+
+  it("round-trips through saveConfig/loadConfig", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tsmb-kw-rt-"));
+    const p = join(dir, "config.json");
+    try {
+      saveConfig(p, { ...getDefaultConfig(), keepWarmMinutes: 45 });
+      expect(loadConfig(p).keepWarmMinutes).toBe(45);
+      saveConfig(p, { ...getDefaultConfig(), keepWarmMinutes: 0 });
+      expect(loadConfig(p).keepWarmMinutes).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

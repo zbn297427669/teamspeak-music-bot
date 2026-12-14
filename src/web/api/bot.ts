@@ -1,7 +1,7 @@
 import { Router } from "express";
 import type { BotManager } from "../../bot/manager.js";
 import type { BotConfig, GuestModeConfig, SpotifyConfig, JellyfinConfig, GateableProvider } from "../../data/config.js";
-import { saveConfig, GATEABLE_PROVIDERS, VOICE_DUCKING_RANGES } from "../../data/config.js";
+import { saveConfig, GATEABLE_PROVIDERS, VOICE_DUCKING_RANGES, DEFAULT_KEEP_WARM_MINUTES } from "../../data/config.js";
 import { normalizeProxyUrl } from "../../net/proxy.js";
 import type { Logger } from "../../logger.js";
 import type { BotDatabase } from "../../data/database.js";
@@ -72,6 +72,7 @@ export function createBotRouter(
     res.json({
       idleTimeoutMinutes: config.idleTimeoutMinutes ?? 0,
       autoPauseOnEmpty: config.autoPauseOnEmpty,
+      keepWarmMinutes: config.keepWarmMinutes ?? DEFAULT_KEEP_WARM_MINUTES,
       ignoreClientsForOccupancy: config.ignoreClientsForOccupancy ?? [],
       voiceDucking: config.voiceDucking,
       localAudioEnabled: config.localAudioEnabled,
@@ -96,6 +97,7 @@ export function createBotRouter(
     const {
       idleTimeoutMinutes,
       autoPauseOnEmpty,
+      keepWarmMinutes,
       ignoreClientsForOccupancy,
       localAudioEnabled,
       voiceDucking,
@@ -108,6 +110,17 @@ export function createBotRouter(
     const hasIdle = idleTimeoutMinutes !== undefined;
     if (hasIdle && (typeof idleTimeoutMinutes !== "number" || idleTimeoutMinutes < 0)) {
       res.status(400).json({ error: "idleTimeoutMinutes must be a non-negative number" });
+      return;
+    }
+
+    // Keep-warm grace minutes: same non-negative-number contract as
+    // idleTimeoutMinutes (0 = off). Out-of-range is a client bug → 400.
+    const hasKeepWarm = keepWarmMinutes !== undefined;
+    if (
+      hasKeepWarm &&
+      (typeof keepWarmMinutes !== "number" || !Number.isFinite(keepWarmMinutes) || keepWarmMinutes < 0)
+    ) {
+      res.status(400).json({ error: "keepWarmMinutes must be a non-negative number" });
       return;
     }
 
@@ -146,6 +159,7 @@ export function createBotRouter(
 
     if (hasIdle) config.idleTimeoutMinutes = idleTimeoutMinutes;
     if (hasAutoPause) config.autoPauseOnEmpty = autoPauseOnEmpty;
+    if (hasKeepWarm) config.keepWarmMinutes = keepWarmMinutes;
     if (hasIgnoreClients) {
       config.ignoreClientsForOccupancy = ignoreClientsForOccupancy
         .filter((v: unknown): v is string => typeof v === "string")
@@ -346,6 +360,7 @@ export function createBotRouter(
     for (const bot of botManager.getAllBots()) {
       if (hasIdle) bot.updateIdleTimeout(config.idleTimeoutMinutes);
       if (hasAutoPause) bot.updateAutoPause(config.autoPauseOnEmpty);
+      if (hasKeepWarm) bot.updateKeepWarm(config.keepWarmMinutes);
       if (hasIgnoreClients) bot.updateIgnoreClients(config.ignoreClientsForOccupancy);
       if (hasVoiceDucking) bot.updateVoiceDucking(config.voiceDucking);
     }
@@ -353,6 +368,7 @@ export function createBotRouter(
     res.json({
       idleTimeoutMinutes: config.idleTimeoutMinutes ?? 0,
       autoPauseOnEmpty: config.autoPauseOnEmpty,
+      keepWarmMinutes: config.keepWarmMinutes ?? DEFAULT_KEEP_WARM_MINUTES,
       ignoreClientsForOccupancy: config.ignoreClientsForOccupancy ?? [],
       voiceDucking: config.voiceDucking,
       localAudioEnabled: config.localAudioEnabled,

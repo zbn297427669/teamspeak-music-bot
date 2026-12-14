@@ -30,11 +30,15 @@ function makeFakeBot() {
     autoPauseCalls: [] as boolean[],
     ignoreClientsCalls: [] as string[][],
     voiceDuckingCalls: [] as VoiceDuckingConfig[],
+    keepWarmCalls: [] as number[],
     updateIdleTimeout(minutes: number) {
       this.idleTimeoutCalls.push(minutes);
     },
     updateAutoPause(enabled: boolean) {
       this.autoPauseCalls.push(enabled);
+    },
+    updateKeepWarm(minutes: number) {
+      this.keepWarmCalls.push(minutes);
     },
     updateIgnoreClients(list: string[]) {
       this.ignoreClientsCalls.push([...list]);
@@ -262,6 +266,80 @@ describe("bot router /settings", () => {
     // follow-up GET reflects the new value
     const followUp = await request(app).get("/api/bot/settings").set("Cookie", cookie);
     expect(followUp.body.autoPauseOnEmpty).toBe(false);
+  });
+
+  it("GET /settings includes keepWarmMinutes (default 10, and safe fallback when absent)", async () => {
+    const res = await request(app).get("/api/bot/settings").set("Cookie", cookie);
+    expect(res.status).toBe(200);
+    expect(res.body.keepWarmMinutes).toBe(10); // getDefaultConfig default
+
+    // A config that predates the key (undefined) still echoes the default.
+    (config as { keepWarmMinutes?: number }).keepWarmMinutes = undefined;
+    const legacy = await request(app).get("/api/bot/settings").set("Cookie", cookie);
+    expect(legacy.body.keepWarmMinutes).toBe(10);
+  });
+
+  it("POST /settings with keepWarmMinutes persists, echoes and hot-applies to bots", async () => {
+    const res = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ keepWarmMinutes: 30 });
+    expect(res.status).toBe(200);
+    expect(res.body.keepWarmMinutes).toBe(30);
+
+    expect(config.keepWarmMinutes).toBe(30);
+    for (const bot of fakeBots) {
+      expect(bot.keepWarmCalls).toEqual([30]);
+    }
+
+    const persisted = JSON.parse(readFileSync(configPath, "utf-8"));
+    expect(persisted.keepWarmMinutes).toBe(30);
+
+    const followUp = await request(app).get("/api/bot/settings").set("Cookie", cookie);
+    expect(followUp.body.keepWarmMinutes).toBe(30);
+  });
+
+  it("POST /settings accepts keepWarmMinutes:0 (feature off) and propagates it", async () => {
+    const res = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ keepWarmMinutes: 0 });
+    expect(res.status).toBe(200);
+    expect(res.body.keepWarmMinutes).toBe(0);
+    expect(config.keepWarmMinutes).toBe(0);
+    for (const bot of fakeBots) {
+      expect(bot.keepWarmCalls).toEqual([0]);
+    }
+  });
+
+  it("POST /settings rejects negative / non-numeric / non-finite keepWarmMinutes with 400", async () => {
+    for (const bad of [-1, -0.5, "30", null, {}, [], true, NaN]) {
+      const res = await request(app)
+        .post("/api/bot/settings")
+        .set("Cookie", cookie)
+        .send({ keepWarmMinutes: bad });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toContain("keepWarmMinutes");
+    }
+    // Nothing was applied or propagated.
+    expect(config.keepWarmMinutes).toBe(10);
+    for (const bot of fakeBots) {
+      expect(bot.keepWarmCalls).toEqual([]);
+    }
+  });
+
+  it("POST /settings without keepWarmMinutes leaves it untouched (partial update)", async () => {
+    config.keepWarmMinutes = 7;
+    const res = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ autoPauseOnEmpty: false });
+    expect(res.status).toBe(200);
+    expect(config.keepWarmMinutes).toBe(7);
+    expect(res.body.keepWarmMinutes).toBe(7);
+    for (const bot of fakeBots) {
+      expect(bot.keepWarmCalls).toEqual([]);
+    }
   });
 
   it("POST /settings with ignoreClientsForOccupancy persists, echoes and hot-applies to bots", async () => {

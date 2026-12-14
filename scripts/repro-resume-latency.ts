@@ -15,7 +15,23 @@
  * exact first-audio and gap timings without decoding opus.
  *
  * Usage: npx tsx scripts/repro-resume-latency.ts <scenario>
- *   scenarios: baseline | severed | severedShort | norange
+ *   scenarios: baseline | severed | severedShort | norange | severedDeep |
+ *              norangeDeep | keepWarmWarm | keepWarmCold
+ *
+ * Keep-warm scenarios (task: 保温宽限期):
+ *   keepWarmWarm — the happy path INSIDE the grace window. The channel empties,
+ *     the track auto-pauses, the CDN connection stays healthy, and a listener
+ *     returns before the window expires. resume() takes the existing fast path
+ *     (drain the backpressured pcmBuffer) — this is the "~72ms" the feature
+ *     promises. Measured here over a longer empty-channel stretch to show the
+ *     latency is pause-length independent while the connection lives.
+ *   keepWarmCold — the grace window EXPIRED with the channel still empty, so
+ *     coldPause() ran: the decoder + upstream connection were released and the
+ *     buffer dropped, keeping only the position. A listener now returns:
+ *     resume() → the frame loop hits "no ffmpeg + empty buffer" → trackEnd on
+ *     the first tick → stream recovery re-acquires the track (fresh request +
+ *     re-position). simulateRecovery replays at the kept position to measure
+ *     the full after-expiry cost (handoff + re-acquire + first audible).
  */
 import { createServer, type Server } from "node:http";
 import { createReadStream, statSync } from "node:fs";
@@ -35,6 +51,8 @@ interface Scenario {
   severAfterMs: number | null  // CDN kills stalled connection after this idle
   rangeSupport: boolean
   observeMs: number            // post-resume observation window
+  coldPause?: boolean          // at the resume point, coldPause() first (grace expired)
+  simulateRecovery?: boolean   // on trackEnd, re-play at the kept position (recovery path)
 }
 
 const SCENARIOS: Record<string, Scenario> = {
@@ -51,6 +69,15 @@ const SCENARIOS: Record<string, Scenario> = {
   // absorbed data runs out. Watch long enough to see the failure sequence.
   severedDeep: { pauseSeconds: 60, severAfterMs: 15_000, rangeSupport: true, observeMs: 220_000 },
   norangeDeep: { pauseSeconds: 60, severAfterMs: 15_000, rangeSupport: false, observeMs: 220_000 },
+  // --- Keep-warm grace period (保温宽限期) ---------------------------------
+  // INSIDE the window: empty channel, healthy CDN, listener returns in time.
+  // resume() = fast path. 30s is far past the ~3.3s needed to fill the 640KB
+  // pcmBuffer high-water, so this also proves latency is pause-length bound.
+  keepWarmWarm: { pauseSeconds: 30, severAfterMs: null, rangeSupport: true, observeMs: 12_000 },
+  // AFTER the window expired: coldPause() released the stream, listener returns,
+  // resume() → trackEnd handoff → recovery re-acquire. Local loopback under-
+  // estimates real-CDN re-acquire cost; the handoff timing is the invariant.
+  keepWarmCold: { pauseSeconds: 30, severAfterMs: null, rangeSupport: true, observeMs: 30_000, coldPause: true, simulateRecovery: true },
 };
 
 interface ReqLog {
@@ -142,7 +169,25 @@ async function main(): Promise<void> {
 
   const logger = pino({ level: process.env.LOG_LEVEL ?? "warn" });
   const player = new AudioPlayer(logger);
-  player.on("trackEnd", () => mark("trackEnd"));
+  let sawTrackEnd = false;
+  let recovered = false;
+  let recoveryReplayAt = -1; // when the simulated recovery re-play started
+  player.on("trackEnd", () => {
+    sawTrackEnd = true;
+    mark("trackEnd");
+    if (scenario.simulateRecovery && !recovered) {
+      // Mirror BotInstance.resumeInterruptedStream: fresh request + re-position
+      // at the elapsed kept by coldPause(). Deferred one tick so the frame
+      // loop finishes its current callback before play() tears everything down.
+      recovered = true;
+      const elapsedSec = player.getElapsed();
+      setTimeout(() => {
+        recoveryReplayAt = Date.now();
+        player.play(url, elapsedSec, SONG_SECONDS);
+        mark(`recovery: fresh request + seek to ${elapsedSec.toFixed(1)}s`);
+      }, 0);
+    }
+  });
   player.on("error", (e) => mark(`player-error: ${e.message}`));
 
   const snap = (label: string) => {
@@ -201,24 +246,65 @@ async function main(): Promise<void> {
   const playedAtResume = played(player);
   lastPlayed = playedAtResume;
   lastAdvanceAt = Date.now();
-  const tResume = Date.now();
-  player.resume();
-  mark("resume()");
-
   const resumeStart = Date.now();
   let resumeToAudioMs = -1;
-  while (Date.now() - resumeStart < scenario.observeMs) {
-    await sleep(10);
-    if (played(player) > playedAtResume) {
-      resumeToAudioMs = Date.now() - tResume;
-      mark(`first-audible-after-resume (+${resumeToAudioMs}ms)`);
-      break;
-    }
-  }
-  if (resumeToAudioMs < 0) mark("NO-AUDIO-within-observe-window");
+  let coldHandoffMs = -1;
+  let recoveryToAudioMs = -1;
 
-  // Keep watching the rest of the window for stalls / trackEnd / recovery.
-  while (Date.now() - resumeStart < scenario.observeMs) await sleep(100);
+  if (scenario.coldPause) {
+    // --- Grace period expired with the channel still empty: cold pause. ---
+    const elapsedAtCold = player.getElapsed();
+    const tCold = Date.now();
+    const released = player.coldPause();
+    mark(`coldPause() released=${released} kept-position=${elapsedAtCold.toFixed(1)}s`);
+    snap("cold-paused");
+
+    // --- A listener returns after the window closed: resume → recovery. ---
+    sawTrackEnd = false;
+    const tResume = Date.now();
+    player.resume();
+    mark("resume() after cold pause");
+    // Handoff: with no ffmpeg and an empty buffer the frame loop must end the
+    // track on its FIRST tick (~20ms), so recovery takes over immediately.
+    const tHandoff = Date.now();
+    while (Date.now() - tHandoff < 5_000) {
+      await sleep(5);
+      if (sawTrackEnd) {
+        coldHandoffMs = Date.now() - tResume;
+        mark(`trackEnd handoff (+${coldHandoffMs}ms)`);
+        break;
+      }
+    }
+    // Recovery cost: from the simulated re-play to the first REAL audio frame
+    // of the re-acquired stream (framesPlayed reset to 0 by play()).
+    const tRecovery = Date.now();
+    while (Date.now() - tRecovery < scenario.observeMs) {
+      await sleep(10);
+      if (recoveryReplayAt > 0 && played(player) > 0) {
+        recoveryToAudioMs = Date.now() - recoveryReplayAt;
+        mark(`recovery first-audible (+${recoveryToAudioMs}ms after re-play)`);
+        break;
+      }
+    }
+    if (recoveryToAudioMs < 0) mark("NO-RECOVERY-AUDIO-within-observe-window");
+  } else {
+    // --- Warm path (and all severed/range scenarios): direct fast resume. ---
+    const tResume = Date.now();
+    player.resume();
+    mark("resume()");
+    while (Date.now() - resumeStart < scenario.observeMs) {
+      await sleep(10);
+      if (played(player) > playedAtResume) {
+        resumeToAudioMs = Date.now() - tResume;
+        mark(`first-audible-after-resume (+${resumeToAudioMs}ms)`);
+        break;
+      }
+    }
+    if (resumeToAudioMs < 0) mark("NO-AUDIO-within-observe-window");
+    // Keep watching the rest of the window for stalls / trackEnd / recovery.
+    while (Date.now() - resumeStart < scenario.observeMs) await sleep(100);
+  }
+
   snap("end-of-observe");
   clearInterval(gapWatcher);
 
@@ -230,7 +316,15 @@ async function main(): Promise<void> {
     const pos = r.range ? `range=${r.range}` : "range=-";
     console.log(`    +${String(r.t - base).padStart(6)}ms  status=${r.status} ${pos} served=${r.servedBytes}B (~${(r.servedBytes / 16000).toFixed(0)}s of audio)${r.destroyed ? "  [SEVERED]" : ""}`);
   }
-  console.log(`\n  RESULT: play-start=${playStartMs}ms  resume→first-audible=${resumeToAudioMs}ms`);
+  if (scenario.coldPause) {
+    console.log(
+      `\n  RESULT: play-start=${playStartMs}ms  ` +
+      `cold-resume→trackEnd-handoff=${coldHandoffMs}ms  ` +
+      `recovery-replay→first-audible=${recoveryToAudioMs}ms`,
+    );
+  } else {
+    console.log(`\n  RESULT: play-start=${playStartMs}ms  resume→first-audible=${resumeToAudioMs}ms`);
+  }
 
   player.stop();
   server.close();

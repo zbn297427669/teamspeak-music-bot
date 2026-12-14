@@ -938,6 +938,45 @@
 
       <div class="setting-row">
         <div class="setting-label">
+          <Icon icon="mdi:thermometer-lines" class="setting-icon" />
+          <div>
+            <div>自动暂停保温时长</div>
+            <div style="font-size:12px; opacity:0.6; margin-top:2px">
+              「无人时自动暂停」触发后，播放流在此时长（分钟）内保持保温：期间有人回到频道可近乎即时从暂停位置继续播放；宽限期到仍无人则释放播放流，之后的恢复需重新获取（较慢）。0 = 关闭保温（保持现行行为）。仅作用于在线音乐（网易云/QQ/B站/酷狗）的自动暂停；直播电台、手动暂停不受影响。修改对下一次自动暂停生效。
+            </div>
+          </div>
+        </div>
+        <div class="prefix-input-wrap">
+          <input
+            v-model.number="keepWarmMinutes"
+            type="number"
+            min="0"
+            step="1"
+            class="input input-sm"
+            style="max-width:80px"
+            placeholder="10"
+            :disabled="keepWarmControlsDisabled"
+            aria-label="自动暂停保温时长（分钟）"
+          />
+          <span style="font-size:13px; opacity:0.7">分钟</span>
+          <button class="btn-primary" :disabled="keepWarmControlsDisabled" @click="saveKeepWarm">
+            {{ !keepWarmLoaded ? '加载设置…' : keepWarmSaving ? '保存中…' : '保存' }}
+          </button>
+        </div>
+        <p
+          v-if="keepWarmMessage"
+          class="voice-ducking-message"
+          :class="`tone-${keepWarmMessageTone}`"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          {{ keepWarmMessage }}
+        </p>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label">
           <Icon icon="mdi:account-off-outline" class="setting-icon" />
           <div>
             <div>占用忽略名单</div>
@@ -2124,6 +2163,17 @@ const idleTimeout = ref(0);
 const autoPauseOnEmpty = ref(false);
 // 占用忽略名单：每行一个 UID / 昵称，保存时按行拆分、去空白、去空行。
 const ignoreClientsText = ref('');
+// 自动暂停保温宽限期（分钟）。与后端 DEFAULT_KEEP_WARM_MINUTES 一致，默认 10，
+// 0 = 关闭（现行行为：不开保温窗口、超时不主动释放播放流）。
+const keepWarmMinutes = ref(10);
+const keepWarmLoaded = ref(false);
+const keepWarmSaving = ref(false);
+const keepWarmControlsDisabled = computed(
+  () => !keepWarmLoaded.value || keepWarmSaving.value,
+);
+const keepWarmMessage = ref('');
+const keepWarmMessageTone = ref<'ok' | 'warn'>('ok');
+let savedKeepWarmMinutes = 10;
 // Voice ducking defaults OFF and retains 30% of the configured player volume.
 // 触发阈值 (dBFS) + 确认时长 (ms)：只有持续、足够响的声音才压低音乐，
 // 键盘声/碰麦等瞬时动静不再触发（与后端 DEFAULT_VOICE_DUCKING 保持一致）。
@@ -2211,6 +2261,11 @@ async function loadIdleTimeout() {
     const res = await axios.get('/api/bot/settings');
     idleTimeout.value = res.data.idleTimeoutMinutes ?? 0;
     autoPauseOnEmpty.value = res.data.autoPauseOnEmpty ?? false;
+    keepWarmMinutes.value =
+      typeof res.data.keepWarmMinutes === 'number' ? res.data.keepWarmMinutes : 10;
+    savedKeepWarmMinutes = keepWarmMinutes.value;
+    keepWarmLoaded.value = true;
+    keepWarmMessage.value = '';
     ignoreClientsText.value = Array.isArray(res.data.ignoreClientsForOccupancy)
       ? res.data.ignoreClientsForOccupancy.join('\n')
       : '';
@@ -2257,6 +2312,32 @@ async function saveAutoPause() {
   try {
     await axios.post('/api/bot/settings', { autoPauseOnEmpty: autoPauseOnEmpty.value });
   } catch { /* ignore */ }
+}
+
+async function saveKeepWarm() {
+  if (!keepWarmLoaded.value || keepWarmSaving.value) return;
+  keepWarmSaving.value = true;
+  keepWarmMessage.value = '';
+  // 与服务器口径一致：非负数字（0 = 关闭保温）。非法输入回落到已保存值。
+  const raw = keepWarmMinutes.value as number | string;
+  const value = raw === '' ? Number.NaN : Number(raw);
+  const submitted = Number.isFinite(value) ? Math.max(0, value) : savedKeepWarmMinutes;
+  keepWarmMinutes.value = submitted;
+  try {
+    const res = await axios.post('/api/bot/settings', { keepWarmMinutes: submitted });
+    // Echo the server-sanitized value back (mirrors the ducking save flow).
+    keepWarmMinutes.value =
+      typeof res.data?.keepWarmMinutes === 'number' ? res.data.keepWarmMinutes : submitted;
+    savedKeepWarmMinutes = keepWarmMinutes.value;
+    keepWarmMessageTone.value = 'ok';
+    keepWarmMessage.value = '已保存';
+  } catch {
+    keepWarmMinutes.value = savedKeepWarmMinutes;
+    keepWarmMessageTone.value = 'warn';
+    keepWarmMessage.value = '保存失败，请稍后重试';
+  } finally {
+    keepWarmSaving.value = false;
+  }
 }
 
 async function saveIgnoreClients() {

@@ -19,6 +19,7 @@ function makeHarness(platform: "bilibili" | "spotify" = "bilibili") {
   const bot = Object.assign(new EventEmitter(), {
     logger, player, queue, tsClient, connected: true, autoPaused: true,
     streamRecovery: null, lifecycleGeneration: 0,
+    _applyKeepWarm: vi.fn(),
     spotifyController: Object.assign(new EventEmitter(), { pause: async () => { sidecarPauses++; } }),
   });
   const methods = BotInstance.prototype as unknown as {

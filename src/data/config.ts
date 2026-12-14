@@ -84,6 +84,11 @@ export const DEFAULT_VOICE_DUCKING: VoiceDuckingConfig = {
   confirmMs: 200,
 };
 
+/** Default keep-warm grace period (minutes) after an auto-pause. Shared by
+ * getDefaultConfig(), loadConfig() sanitization and the settings API's
+ * fallback for legacy configs without the key. 0 = feature off. */
+export const DEFAULT_KEEP_WARM_MINUTES = 10;
+
 /** Accepted ranges for the two trigger fields, the single source of truth for
  * loadConfig(), POST /api/bot/settings and the ducking controller. Values
  * outside them are treated as invalid (defaults / ignored), never clamped
@@ -170,6 +175,22 @@ export interface BotConfig {
   /** Lower music volume while voice from another client is being received. */
   voiceDucking: VoiceDuckingConfig;
   idleTimeoutMinutes: number;
+  /**
+   * Keep-warm grace period (minutes) after an auto-pause (autoPauseOnEmpty).
+   *
+   * While the window is open the auto-paused stream stays completely intact
+   * (decoder + upstream connection kept, paused position preserved), so a
+   * listener returning within the window resumes near-instantly on the fast
+   * path. When the window expires with the channel still empty, the stream is
+   * released ("cold pause") and a later resume goes through the stream
+   * recovery path (fresh URL + re-position). 0 = off: no window, no
+   * proactive release (the legacy behavior).
+   *
+   * Only the auto-pause path and only tracks with a stream-recovery path
+   * (netease/qq/bilibili/kugou, never live radio) are affected; manual
+   * pauses never keep warm. Default 10.
+   */
+  keepWarmMinutes: number;
   /** Enable uploading and playback of server-stored local audio files. */
   localAudioEnabled: boolean;
   /**
@@ -270,6 +291,7 @@ export function getDefaultConfig(): BotConfig {
     ignoreClientsForOccupancy: [],
     voiceDucking: { ...DEFAULT_VOICE_DUCKING },
     idleTimeoutMinutes: 0,
+    keepWarmMinutes: DEFAULT_KEEP_WARM_MINUTES,
     localAudioEnabled: true,
     savedQueuesEnabled: false,
     perUserMusicAccounts: false,
@@ -506,6 +528,17 @@ export function loadConfig(path: string): BotConfig {
         ? Math.min(5, Math.max(0, Math.trunc(rawRetries)))
         : defaults.playUrlRetries;
 
+    // Keep-warm grace minutes. A legacy config without the key loads as the
+    // default (10); a non-numeric / non-finite value falls back the same way;
+    // a negative number clamps to 0 (off) — the safe direction, mirroring
+    // playUrlRetries' lower clamp. Fractions are kept (the timer arithmetic
+    // is float-safe), matching idleTimeoutMinutes' un-truncated tolerance.
+    const rawKeepWarm = partial.keepWarmMinutes;
+    const keepWarmMinutes =
+      typeof rawKeepWarm === "number" && Number.isFinite(rawKeepWarm)
+        ? Math.max(0, rawKeepWarm)
+        : defaults.keepWarmMinutes;
+
     // Occupancy ignore list (UID / nickname entries). Legacy config.json
     // without the key loads as [] ; junk shapes (hand-edited `null`, a bare
     // string) fall back to the default too, and non-string / blank entries are
@@ -602,6 +635,7 @@ export function loadConfig(path: string): BotConfig {
       perUserMusicAccounts,
       playKeepsQueue,
       playUrlRetries,
+      keepWarmMinutes,
       voiceDucking,
       defaultPlatform: defaultPlatformPref,
       ignoreClientsForOccupancy,

@@ -1070,6 +1070,55 @@ export class AudioPlayer extends EventEmitter {
     // died silently while backpressured during the pause (see RESUME_GRACE_MS).
     this.resumeGraceUntil = performance.now() + AudioPlayer.RESUME_GRACE_MS;
   }
+  /**
+   * COLD PAUSE (keep-warm grace expiry / manual pause during a window).
+   *
+   * Releases the decoder process and its upstream connection while keeping
+   * the paused POSITION (state stays "paused", framesPlayed/seekOffset and the
+   * queue are untouched). The leftover buffer is dropped on purpose: resume()
+   * must not replay stale pre-pause audio — with no ffmpeg and an empty
+   * buffer the frame loop ends the track on its first tick, so the
+   * orchestrator's stream recovery (fresh URL + re-position at the recorded
+   * elapsed) takes over immediately. That is the documented slow path
+   * (scripts/repro-resume-latency.ts), paid deliberately at a known time
+   * instead of by a zombie decoder whose connection a CDN reaped silently.
+   *
+   * Refuses (returns false, changes nothing) when the player is not paused or
+   * the source cannot be re-acquired in place: live radio (resume RE-DIALS by
+   * design — there is no position to keep) and the external Spotify sidecar
+   * (teardown belongs to SpotifyController, not here).
+   *
+   * The 20ms frame loop keeps ticking while paused (as it always has) so a
+   * later resume() is immediate.
+   */
+  coldPause(): boolean {
+    if (this.state !== "paused") return false;
+    if (this.live || this.externalMode) return false;
+    if (this.ffmpeg) {
+      const proc = this.ffmpeg;
+      this.ffmpeg = null;
+      const pid = proc.pid;
+      if (pid) this.forceCleanup(proc, pid);
+    }
+    if (this.downloader) {
+      const ps = this.downloader;
+      this.downloader = null;
+      this.intentionalCleanup.add(ps);
+      try { ps.kill("SIGTERM"); } catch { /* already gone */ }
+    }
+    if (this.currentTempDir) {
+      cleanupTempDir(this.currentTempDir);
+      this.currentTempDir = null;
+    }
+    // Drop the stale buffer and decoder bookkeeping; KEEP the timeline
+    // (framesPlayed/seekOffset), the URL metadata and the paused state.
+    this.pcmBuffer = Buffer.alloc(0);
+    this.ffmpegDiagnostics = null;
+    this.ffmpegPaused = false;
+    this.emptyFrameAttempts = 0;
+    return true;
+  }
+
   /** True while attached to an endless source (internet radio). */
   isLive(): boolean { return this.live; }
   resetFailures(): void { this.consecutiveFailures = 0; }

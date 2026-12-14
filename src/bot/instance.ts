@@ -46,6 +46,13 @@ import {
   isIgnoredForOccupancy,
   shouldResumeOnReturn,
 } from "./auto-pause.js";
+import {
+  isKeepWarmEligible,
+  isKeepWarmEnabled,
+  nextKeepWarm,
+  type KeepWarmEvent,
+  type KeepWarmPhase,
+} from "./keep-warm.js";
 import { isSpotifyUri } from "../music/spotify/webapi.js";
 import path from "node:path";
 import { SpotifyController } from "../music/spotify/controller.js";
@@ -306,6 +313,14 @@ export class BotInstance extends EventEmitter {
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private channelUserCount = 0;
   private autoPaused = false;
+  /**
+   * Keep-warm grace window state (see keep-warm.ts): "warm" while an
+   * auto-paused eligible track is being kept resumable, "off" otherwise.
+   */
+  private keepWarmPhase: KeepWarmPhase = "off";
+  /** Pending grace-expiry timer; at most one is ever armed (arming always
+   *  replaces), generation-fenced and unref'd like the reconnect timer. */
+  private keepWarmTimer: ReturnType<typeof setTimeout> | null = null;
   /** True while the audible track is served by the Spotify sidecar (external
    *  PCM mode) — drives fence/handoff decisions in resolveAndPlay + cmdStop. */
   private currentSourceIsSpotify = false;
@@ -617,6 +632,9 @@ export class BotInstance extends EventEmitter {
       this.connected = false;
       this.openProtocol?.reset();
       this._cancelIdleTimer();
+      // A lifecycle change also ends any keep-warm window: its timer must not
+      // fire against a dead connection, and the queue is about to be cleared.
+      this._applyKeepWarm("end");
       this.unregisterManagedVoiceClient(MANAGED_VOICE_CLIENT_RELEASE_GRACE_MS);
       this.voiceDucking.reset(true);
       // Cancel any pending live-queue snapshot BEFORE clearing the queue: a
@@ -656,6 +674,8 @@ export class BotInstance extends EventEmitter {
       this._cancelIdleTimer();
       // Fresh connection — clear any stale auto-pause flag from a prior session.
       this.autoPaused = false;
+      // Same for a stale keep-warm window: the prior session's stream is gone.
+      this._applyKeepWarm("end");
       this._startIdlePoller();
       this._startJellyfinReportPoller();
       this.openProtocol?.scheduleAnnounce();
@@ -874,6 +894,9 @@ export class BotInstance extends EventEmitter {
     this.autoReconnectEnabled = false;
     this._cancelReconnect();
     this._cancelIdleTimer();
+    // Timer hygiene: the keep-warm grace timer must not survive an explicit
+    // stop (it also covers the idle-timeout disconnect, which routes here).
+    this._applyKeepWarm("end");
     this.voiceDucking.reset(true);
     // Cancel any pending live-queue snapshot before clearing so it can't fire
     // afterwards and persist an empty queue over the state we keep for restore
@@ -975,15 +998,31 @@ export class BotInstance extends EventEmitter {
   /** 外部更新 autoPauseOnEmpty（由 API 保存时调用） */
   updateAutoPause(enabled: boolean): void {
     this.config.autoPauseOnEmpty = enabled;
-    if (!enabled && this.autoPaused && this.player.getState() === "paused") {
-      this.player.resume();
-      if (this.queue.current()?.platform === "spotify") {
-        this.spotifyController.resume().catch((err) =>
-          this.logger.warn({ err }, "Spotify resume failed (auto-pause disabled)"));
+    if (!enabled) {
+      // The feature is off: end any keep-warm window (no cold pause — the
+      // stream keeps today's passive behavior), then apply the legacy
+      // un-pause of an auto-paused track.
+      this._applyKeepWarm("end");
+      if (this.autoPaused && this.player.getState() === "paused") {
+        this.player.resume();
+        if (this.queue.current()?.platform === "spotify") {
+          this.spotifyController.resume().catch((err) =>
+            this.logger.warn({ err }, "Spotify resume failed (auto-pause disabled)"));
+        }
+        this.autoPaused = false;
+        this.emit("stateChange");
       }
-      this.autoPaused = false;
-      this.emit("stateChange");
     }
+  }
+
+  /**
+   * 外部更新 keepWarmMinutes（由 API 保存时调用）。0（或任何非正数）= 关闭：
+   * 取消进行中的保温窗口（流保持现状 = 现行行为，不做冷暂停）。非零新值只对
+   * 下一次自动暂停生效——进行中的窗口保持其原有到期时间，不在保存瞬间重排。
+   */
+  updateKeepWarm(minutes: number): void {
+    this.config.keepWarmMinutes = minutes;
+    if (!isKeepWarmEnabled(minutes)) this._applyKeepWarm("end");
   }
 
   /** Hot-apply voice ducking without mutating the user's base player volume. */
@@ -1040,6 +1079,9 @@ export class BotInstance extends EventEmitter {
           this.logger.warn({ err }, "Spotify pause failed (occupancy)"));
       }
       this.autoPaused = true;
+      // Keep-warm grace window (config.keepWarmMinutes): only the auto-pause
+      // path opens one, and only for tracks with a stream-recovery path.
+      this._applyKeepWarm("autoPause");
       this.emit("stateChange");
     } else if (action === "resume") {
       this.logger.info(
@@ -1052,7 +1094,81 @@ export class BotInstance extends EventEmitter {
           this.logger.warn({ err }, "Spotify resume failed (occupancy)"));
       }
       this.autoPaused = false;
+      // The episode ended on the fast path — the window served its purpose.
+      this._applyKeepWarm("end");
       this.emit("stateChange");
+    }
+  }
+
+  private _cancelKeepWarmTimer(): void {
+    if (this.keepWarmTimer) {
+      clearTimeout(this.keepWarmTimer);
+      this.keepWarmTimer = null;
+    }
+  }
+
+  /**
+   * Run one keep-warm state-machine event (keep-warm.ts) and execute its
+   * transition: arm/cancel the grace timer, cold-pause the stream, log.
+   *
+   * `episodeStillActive` is only consulted by graceExpiry: the timer firing
+   * is not enough — the auto-paused episode must still be the live world
+   * state (connected + still autoPaused + player still paused). A stale
+   * timer (e.g. one that survived a path we did not wire) ends silently
+   * instead of releasing a stream that belongs to a newer episode.
+   */
+  private _applyKeepWarm(event: KeepWarmEvent): void {
+    const song = this.queue.current();
+    const live = !!song && (song.live === true || song.platform === "radio");
+    const episodeStillActive =
+      this.connected && this.autoPaused && this.player.getState() === "paused";
+    const transition = nextKeepWarm(event, {
+      phase: this.keepWarmPhase,
+      enabled: isKeepWarmEnabled(this.config.keepWarmMinutes),
+      eligible: isKeepWarmEligible(song?.platform, live),
+      episodeStillActive,
+    });
+    if (
+      transition.phase === this.keepWarmPhase &&
+      !transition.armTimer &&
+      !transition.cancelTimer &&
+      !transition.coldPause
+    ) {
+      return; // no-op event (e.g. "end" while already off)
+    }
+    this.keepWarmPhase = transition.phase;
+    if (transition.cancelTimer) this._cancelKeepWarmTimer();
+    if (transition.coldPause) {
+      const released = this.player.coldPause();
+      this.logger.info(
+        {
+          released,
+          elapsed: Math.round(this.player.getElapsed()),
+          songId: song?.id,
+          platform: song?.platform,
+        },
+        event === "graceExpiry"
+          ? "Keep-warm grace expired — channel still empty, released the paused stream (cold pause)"
+          : "Keep-warm ended by manual pause — released the paused stream (cold pause)",
+      );
+    }
+    if (transition.armTimer) {
+      const minutes = this.config.keepWarmMinutes;
+      const generation = this.lifecycleGeneration;
+      this.keepWarmTimer = setTimeout(() => {
+        this.keepWarmTimer = null;
+        // Generation + connection fence: a disconnect/reconnect between arming
+        // and firing must not cold-pause a stream of a newer lifecycle.
+        if (!this.connected || this.lifecycleGeneration !== generation) return;
+        this._applyKeepWarm("graceExpiry");
+      }, minutes * 60 * 1000);
+      // Never hold the process open for a pending window (the web server keeps
+      // it alive in production; tests and shutdown paths must not hang).
+      this.keepWarmTimer.unref?.();
+      this.logger.info(
+        { keepWarmMinutes: minutes, songId: song?.id, platform: song?.platform },
+        "Keep-warm window opened after auto-pause",
+      );
     }
   }
 
@@ -1348,6 +1464,10 @@ export class BotInstance extends EventEmitter {
     onFailure?: (failure: PlayFailure) => void,
     commitQueue?: () => void,
   ): Promise<boolean> {
+    // Starting (or restarting) a track ends any keep-warm episode: the new
+    // playback supersedes the paused one. Covers !play/!playnext/!add jumps,
+    // web play/skip, playlists, FM and prev — every path that lands here.
+    this._applyKeepWarm("end");
     const request = Symbol();
     this.playbackRequest = request;
     const generation = this.lifecycleGeneration;
@@ -2053,6 +2173,10 @@ export class BotInstance extends EventEmitter {
     }
     // User-initiated pause — clear auto-pause so occupancy won't auto-resume it.
     this.autoPaused = false;
+    // A manual pause during a keep-warm window ends the episode immediately
+    // as a COLD pause (the user asked to stop; nothing stays warm). While no
+    // window is open this is a no-op — manual pauses never release the stream.
+    this._applyKeepWarm("manualPause");
     this.emit("stateChange");
     return "Paused";
   }
@@ -2073,6 +2197,9 @@ export class BotInstance extends EventEmitter {
     }
     // User-initiated resume — drop any auto-pause flag.
     this.autoPaused = false;
+    // A manual resume ends the window too: if it was open, the stream was
+    // still warm, so player.resume() above took the fast path.
+    this._applyKeepWarm("end");
     this.emit("stateChange");
     return "Resumed";
   }
@@ -2089,6 +2216,9 @@ export class BotInstance extends EventEmitter {
     else this.player.stopWithFade();
     this.jellyfinReporter?.onStop();
     this.autoPaused = false;
+    // Stop ends the episode: the player is being torn down, no window may
+    // outlive it (its timer must not cold-pause a stopped player later).
+    this._applyKeepWarm("end");
     this.queue.clear();
     this.sweepLocalAudio("stopped");
     this.disableFmMode();
@@ -2181,6 +2311,8 @@ export class BotInstance extends EventEmitter {
     this.currentSourceIsSpotify = false;
     this.player.stop();
     this.jellyfinReporter?.onStop();
+    // The queue and the player are gone — end any keep-warm window with them.
+    this._applyKeepWarm("end");
     this.queue.clear();
     this.sweepLocalAudio("queue_cleared");
     this.disableFmMode();
@@ -2657,6 +2789,12 @@ export class BotInstance extends EventEmitter {
    */
   async playNext(maxRetries = 3, onFailure?: (failure: PlayFailure) => void): Promise<boolean> {
     if (this.isAdvancing || !this.connected) return false;
+    // Advancing the queue (user skip, or an end-of-track continuation) ends
+    // the keep-warm episode even when no candidate resolves: the paused stream
+    // this window was protecting is about to be stopped or replaced. (Auto-
+    // advance can never reach here while a window is open — end-of-stream
+    // detection is gated on state "playing", and a window implies "paused".)
+    this._applyKeepWarm("end");
     this.isAdvancing = true;
     let started = false;
     const blockedProviders = new Set<string>();

@@ -684,6 +684,146 @@ describe("AudioPlayer post-resume underrun guard", () => {
   });
 });
 
+describe("AudioPlayer coldPause (keep-warm grace expiry)", () => {
+  // Same stubbing rules as the underrun-guard suite above: EventEmitter +
+  // PassThrough pipes, pid: undefined keeps forceCleanup() a no-op.
+  function stubChild() {
+    return Object.assign(new EventEmitter(), {
+      pid: undefined,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    });
+  }
+  function armFakeClock(): void {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  }
+  function restartLoopUnderFakeClock(player: AudioPlayer): void {
+    const internal = player as unknown as { frameLoopRunning: boolean; startFrameLoop(): void };
+    internal.frameLoopRunning = false;
+    internal.startFrameLoop();
+  }
+
+  it("releases decoder + buffer but keeps the paused position and URL metadata", async () => {
+    const child = stubChild();
+    vi.mocked(spawn).mockReturnValueOnce(child as unknown as ChildProcess);
+    const player = new AudioPlayer(silentLogger);
+    try {
+      player.play("https://cdn.example/audio", 30, 600);
+      // ~100 frames of "delivered" audio land in pcmBuffer.
+      child.stdout.write(Buffer.alloc(100 * 3840));
+      await new Promise((resolve) => setImmediate(resolve));
+      player.pause();
+      armFakeClock();
+      restartLoopUnderFakeClock(player);
+
+      const internal = player as unknown as {
+        ffmpeg: unknown; downloader: unknown; pcmBuffer: Buffer; currentUrl: string;
+      };
+      const elapsedBefore = player.getElapsed();
+      expect(internal.ffmpeg).not.toBeNull();
+      expect(internal.pcmBuffer.length).toBeGreaterThan(0);
+
+      expect(player.coldPause()).toBe(true);
+
+      // Released: decoder gone, stale buffer dropped.
+      expect(internal.ffmpeg).toBeNull();
+      expect(internal.downloader).toBeNull();
+      expect(internal.pcmBuffer.length).toBe(0);
+      // Kept: paused state, timeline position, URL metadata (recovery needs them).
+      expect(player.getState()).toBe("paused");
+      expect(player.getElapsed()).toBe(elapsedBefore);
+      expect(internal.currentUrl).toBe("https://cdn.example/audio");
+    } finally {
+      vi.useRealTimers();
+      player.stop();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+  });
+
+  it("resume after a cold pause ends the track on the FIRST tick — the recovery handoff", () => {
+    const child = stubChild();
+    vi.mocked(spawn).mockReturnValueOnce(child as unknown as ChildProcess);
+    const player = new AudioPlayer(silentLogger);
+    let ended = false;
+    player.on("trackEnd", () => { ended = true; });
+    try {
+      player.play("https://cdn.example/audio", 0, 600);
+      player.pause();
+      armFakeClock();
+      restartLoopUnderFakeClock(player);
+
+      expect(player.coldPause()).toBe(true);
+      player.resume();
+
+      // No ffmpeg + empty buffer: the frame loop's end-detection fires on the
+      // first tick (state flips to idle), so BotInstance's stream recovery
+      // (fresh URL + re-position) takes over immediately instead of playing
+      // silence or stale audio.
+      vi.advanceTimersByTime(20);
+      expect(ended).toBe(true);
+      expect(player.getState()).toBe("idle");
+    } finally {
+      vi.useRealTimers();
+      player.stop();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+  });
+
+  it("refuses when the player is not paused (idle or playing)", () => {
+    const child = stubChild();
+    vi.mocked(spawn).mockReturnValueOnce(child as unknown as ChildProcess);
+    const player = new AudioPlayer(silentLogger);
+    try {
+      expect(player.coldPause()).toBe(false); // idle: nothing to release
+      player.play("https://cdn.example/audio", 0, 600);
+      expect(player.getState()).toBe("playing");
+      expect(player.coldPause()).toBe(false); // playing: only the paused state qualifies
+      const internal = player as unknown as { ffmpeg: unknown };
+      expect(internal.ffmpeg).not.toBeNull(); // untouched
+    } finally {
+      vi.useRealTimers();
+      player.stop();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+  });
+
+  it("refuses a live radio stream — resume re-dials by design, nothing to keep", () => {
+    const child = stubChild();
+    vi.mocked(spawn).mockReturnValueOnce(child as unknown as ChildProcess);
+    const player = new AudioPlayer(silentLogger);
+    try {
+      player.play("https://radio.example/stream", 0, 0, true);
+      player.pause();
+      expect(player.getState()).toBe("paused");
+      expect(player.coldPause()).toBe(false);
+      const internal = player as unknown as { ffmpeg: unknown };
+      expect(internal.ffmpeg).not.toBeNull(); // decoder stays: warm pause is the live contract
+    } finally {
+      vi.useRealTimers();
+      player.stop();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+  });
+
+  it("refuses external (spotify sidecar) mode — teardown belongs to SpotifyController", () => {
+    const player = new AudioPlayer(silentLogger);
+    try {
+      player.playPcmStream(new PassThrough());
+      expect(player.getState()).toBe("playing");
+      player.pause();
+      expect(player.getState()).toBe("paused");
+      expect(player.coldPause()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      player.stop();
+    }
+  });
+});
+
 describe("AudioPlayer transient ducking gain", () => {
   it("layers ducking on the PCM path without changing the user's base volume", () => {
     const player = new AudioPlayer(silentLogger);

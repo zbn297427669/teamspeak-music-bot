@@ -540,6 +540,7 @@ function makeResolveCtx(opts: {
     voteSkipUsers: new Set<string>(),
     queue: { current: vi.fn(() => null) },
     autoPaused: false,
+    _applyKeepWarm: vi.fn(),
     currentSourceIsSpotify: opts.currentSourceIsSpotify ?? false,
     effectiveDuration: undefined,
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -660,6 +661,7 @@ describe("queue advancement after a provider-wide failure", () => {
       queue,
       player: makePlayer(),
       voteSkipUsers: new Set<string>(),
+      _applyKeepWarm: vi.fn(),
       resolveAndPlay: vi.fn(async (track: QueuedSong, onFailure: (failure: PlayFailure) => void) => {
         if (track.platform === "qq") return true;
         onFailure({ platform, songId: track.id, code, message: "Provider unavailable" });
@@ -924,6 +926,7 @@ describe("BotInstance transport delegation — spotify current song", () => {
       logger: { warn: vi.fn() },
       emit: vi.fn(),
       autoPaused: true,
+      _applyKeepWarm: vi.fn(),
       currentSourceIsSpotify: true,
       sweepLocalAudio: vi.fn(),
       disableFmMode: vi.fn(),
@@ -1060,6 +1063,7 @@ describe("BotInstance.playNext — spotify teardown on queue exhaust (R3-6)", ()
       connected: true,
       isAdvancing: false,
       isFmMode: false,
+      _applyKeepWarm: vi.fn(),
       currentSourceIsSpotify: opts.currentSourceIsSpotify,
       voteSkipUsers: new Set<string>(),
       queue: { next: vi.fn(() => null), unplayedCount: vi.fn(() => 0) },
@@ -1103,6 +1107,7 @@ describe("BotInstance.handleOccupancy — spotify auto-pause delegation (C4)", (
       queue: { current: vi.fn(() => ({ platform: currentPlatform })) },
       config: { autoPauseOnEmpty: true },
       autoPaused: false,
+      _applyKeepWarm: vi.fn(),
       logger: { warn: vi.fn(), info: vi.fn() },
       emit: vi.fn(),
       _scheduleIdleCheck: vi.fn(),
@@ -2386,6 +2391,7 @@ describe("BotInstance trackEnd — stale playback sessions", () => {
     const ctx: any = {
       song, provider, player, connected: true, effectiveDuration: duration,
       lifecycleGeneration: 0,
+      _applyKeepWarm: vi.fn(),
       streamRecovery: null, queue: { current: () => current },
       spotifyController: new EventEmitter(), tsClient: { sendVoiceData: vi.fn() },
       logger: { warn: vi.fn(), debug: vi.fn(), error: vi.fn() }, emit: vi.fn(),
@@ -2655,6 +2661,7 @@ describe("BotInstance — OpenProtocol & command routing", () => {
       currentSourceIsSpotify: false,
       disconnectEmitted: false,
       _cancelIdleTimer: vi.fn(),
+      _applyKeepWarm: vi.fn(),
       _startIdlePoller: vi.fn(),
       _startJellyfinReportPoller: vi.fn(),
       unregisterManagedVoiceClient: vi.fn(),
