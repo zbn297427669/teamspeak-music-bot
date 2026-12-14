@@ -102,20 +102,32 @@ export function buildFfmpegArgs(url: string, seekSeconds: number): string[] {
     ["bilivideo.com", "bilivideo.cn", "bilibili.com", "szbdyd.com", "mountaintoys.cn"].some(
       domain => httpHostname === domain || httpHostname.endsWith(`.${domain}`),
     );
+  const isNetease = isHttp && (url.includes("music.126.net") || url.includes("music.163.com"));
 
   if (isBilibili) {
     args.push(
       "-headers",
       `Referer: https://www.bilibili.com\r\nUser-Agent: ${BROWSER_UA}\r\n`,
     );
-  } else if (isHttp && (url.includes("music.126.net") || url.includes("music.163.com"))) {
+  } else if (isNetease) {
     args.push(
       "-headers",
       `Referer: https://music.163.com/\r\nUser-Agent: ${BROWSER_UA}\r\n`,
     );
   }
 
-  if (isHttp) {
+  // No internal reconnect for NetEase: its CDN rejects Range requests (see the
+  // output-side seek below), so FFmpeg cannot re-request from the interrupted
+  // offset — a reconnect restarts the download at byte 0 and the song audibly
+  // starts over while the player timeline keeps counting from the old position
+  // (measured: scripts/repro-resume-latency.ts scenario 'norangeDeep'). An
+  // expired signed URL is worse: FFmpeg spins on 403s with up-to-30s backoff
+  // instead of failing. Without the flags a dead connection terminates FFmpeg
+  // promptly and the orchestrator's stream recovery (resumeInterruptedStream:
+  // fresh URL + seek to the interrupted position) takes over within seconds.
+  // Range-capable CDNs (Bilibili, QQ) keep the flags — their reconnects
+  // resume at the correct byte offset (scenario 'severedDeep').
+  if (isHttp && !isNetease) {
     args.push(
       "-reconnect", "1",
       // Long B站 streams sit on a CDN whose session/token can close the
@@ -268,6 +280,27 @@ export class AudioPlayer extends EventEmitter {
   // as dead and advance instead of staying silent forever. Set high so a normal
   // transient underrun never trips it.
   private static readonly MAX_STALL_ATTEMPTS = 3000;
+  /**
+   * Post-resume underrun guard. While a channel sits empty the player is
+   * paused with FFmpeg kept alive but backpressured (stdout paused once
+   * pcmBuffer hits BUFFER_HIGH_WATER). The upstream connection then idles for
+   * the whole absence: CDNs drop stalled connections and signed playback URLs
+   * expire. FFmpeg — blocked on the stdout write — does not notice any of it.
+   * On resume the listener first hears the buffered audio, then silence while
+   * FFmpeg's own reconnect crawls through its exponential backoff (up to 30s
+   * per attempt), or — far from the track end — the full MAX_STALL_ATTEMPTS
+   * (60s) stall window elapses before the stream is declared dead.
+   *
+   * For RESUME_GRACE_MS after every non-live resume, RESUME_UNDERRUN_LIMIT
+   * consecutive dry ticks instead end the track, so the orchestrator's stream
+   * recovery (fresh URL at the same position) takes over within seconds. A
+   * healthy connection refills the buffer far faster than this window, so the
+   * short limit cannot false-trigger on a live stream.
+   */
+  private static readonly RESUME_GRACE_MS = 15_000;
+  private static readonly RESUME_UNDERRUN_LIMIT = 150; // ~3s of consecutive dryness
+  /** performance.now() deadline of the post-resume grace window (0 = inactive). */
+  private resumeGraceUntil = 0;
   /**
    * Dead-stream guard for live radio. A radio stream that produces no audio for
    * this long is genuinely dead (the endpoint usually severed hours ago), so the
@@ -698,6 +731,7 @@ export class AudioPlayer extends EventEmitter {
 
     this.ffmpegPaused = false;
     this.spawnFailed = false;
+    this.resumeGraceUntil = 0;
     this.state = "idle";
     this.currentUrl = "";
     this.seekOffset = 0;
@@ -813,13 +847,17 @@ export class AudioPlayer extends EventEmitter {
         // End the track when FFmpeg has gone silent: quickly if we're near the
         // end (normal EOF), or after a much longer stall window if we're not
         // (a dead/expired stream — #89 — so playback recovers instead of going
-        // permanently silent).
+        // permanently silent). Inside the post-resume grace window the short
+        // RESUME_UNDERRUN_LIMIT applies instead — see its doc comment.
+        const inResumeGrace = !this.live && performance.now() < this.resumeGraceUntil;
         if (
           shouldEndOnStall(
             this.emptyFrameAttempts,
             isNearEnd,
-            AudioPlayer.MAX_EMPTY_ATTEMPTS,
-            this.live ? AudioPlayer.MAX_LIVE_STALL_ATTEMPTS : AudioPlayer.MAX_STALL_ATTEMPTS,
+            inResumeGrace ? AudioPlayer.RESUME_UNDERRUN_LIMIT : AudioPlayer.MAX_EMPTY_ATTEMPTS,
+            inResumeGrace
+              ? AudioPlayer.RESUME_UNDERRUN_LIMIT
+              : this.live ? AudioPlayer.MAX_LIVE_STALL_ATTEMPTS : AudioPlayer.MAX_STALL_ATTEMPTS,
           )
         ) {
           this.logger.info({
@@ -830,6 +868,7 @@ export class AudioPlayer extends EventEmitter {
             duration: this.currentSongDuration,
             remaining: Math.round(this.currentSongDuration - elapsed),
             nearEnd: isNearEnd,
+            resumeGrace: inResumeGrace,
             stderr: this.ffmpegDiagnostics?.getTail() ?? "",
           }, "FFmpeg stopped outputting data, ending track");
           this.frameLoopRunning = false;
@@ -1027,6 +1066,9 @@ export class AudioPlayer extends EventEmitter {
     this.resumeSilenceFrames = 3;
     this.setTransportRamp(1, 3, 5);
     this.state = "playing";
+    // Arm the post-resume underrun guard: the upstream connection may have
+    // died silently while backpressured during the pause (see RESUME_GRACE_MS).
+    this.resumeGraceUntil = performance.now() + AudioPlayer.RESUME_GRACE_MS;
   }
   /** True while attached to an endless source (internet radio). */
   isLive(): boolean { return this.live; }
