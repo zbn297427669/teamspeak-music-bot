@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Resolver, type Client as SDKClient, type ClientOptions as SDKClientOptions, type ResolvedAddr } from "@honeybbq/teamspeak/client";
-import { TS3Client, type TS3VoiceSendFailure } from "./client.js";
+import { TS3Client, type TS3VoiceSendFailure, type TS3VoiceActivity } from "./client.js";
 import type { TrackingVoiceEndpointResolver } from "./voice-endpoint.js";
 import type { Logger } from "../logger.js";
 
@@ -358,5 +358,78 @@ describe("TS3Client voice send failure lifecycle", () => {
     await vi.advanceTimersByTimeAsync(3000);
     expect(records.filter(record => record.level === "warn").filter(record => String(record.args[1]).includes("udp send error"))).toHaveLength(1);
     expect(JSON.stringify(records)).not.toContain("credential-secret");
+  });
+});
+
+describe("TS3Client voiceData → voiceActivity forwarding", () => {
+  let client: TS3Client;
+  let sdk: FakeSdkClient;
+  let events: TS3VoiceActivity[];
+  let logger: Logger;
+
+  const createClient = () => {
+    logger = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
+    return new TS3Client(
+      {
+        host: "localhost",
+        port: 9987,
+        queryPort: 10011,
+        nickname: "VoiceFwdTest",
+        serverProtocol: "ts3",
+        sdkClientFactory: (_identity, addr, _nickname, sdkOptions) =>
+          new FakeSdkClient(addr, sdkOptions) as unknown as SDKClient,
+      },
+      logger,
+    );
+  };
+
+  // The SDK's VoiceDataEvent shape; the wrapper only reads a few fields.
+  const voiceEvent = (overrides: Record<string, unknown> = {}) => ({
+    session: 1,
+    clientID: 21,
+    whisper: false,
+    seq: 7,
+    receivedAt: 1234,
+    codec: 5,
+    data: new Uint8Array([0xfc, 0x70, 0x0c]),
+    ...overrides,
+  });
+
+  beforeEach(async () => {
+    client = createClient();
+    await client.connect();
+    sdk = (client as unknown as Harness).client!;
+    events = [];
+    client.on("voiceActivity", activity => events.push(activity));
+  });
+
+  afterEach(() => {
+    client.disconnect();
+  });
+
+  it("forwards another client's frame with its codec and payload", () => {
+    const data = new Uint8Array([0xfc, 0x70, 0x0c]);
+    sdk.emit("voiceData", voiceEvent({ data }));
+
+    expect(events).toEqual([{ clientId: 21, codec: 5, data }]);
+  });
+
+  it("forwards the empty end-of-speech marker so the bot can release early", () => {
+    const data = new Uint8Array(0);
+    sdk.emit("voiceData", voiceEvent({ clientID: 7, codec: 4, data }));
+
+    expect(events).toEqual([{ clientId: 7, codec: 4, data }]);
+  });
+
+  it("still suppresses the bot's own packets", () => {
+    sdk.emit("voiceData", voiceEvent({ clientID: 42 })); // 42 = FakeSdkClient's id
+    expect(events).toEqual([]);
+  });
+
+  it("attaches the remembered UID of a visible sender", () => {
+    sdk.emit("clientEnter", { id: 21, uid: "human-uid=", nickname: "Listener" });
+    sdk.emit("voiceData", voiceEvent());
+
+    expect(events).toEqual([{ clientId: 21, codec: 5, data: new Uint8Array([0xfc, 0x70, 0x0c]), clientUid: "human-uid=" }]);
   });
 });

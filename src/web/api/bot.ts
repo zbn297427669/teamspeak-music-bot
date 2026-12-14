@@ -1,7 +1,7 @@
 import { Router } from "express";
 import type { BotManager } from "../../bot/manager.js";
 import type { BotConfig, GuestModeConfig, SpotifyConfig, JellyfinConfig, GateableProvider } from "../../data/config.js";
-import { saveConfig, GATEABLE_PROVIDERS } from "../../data/config.js";
+import { saveConfig, GATEABLE_PROVIDERS, VOICE_DUCKING_RANGES } from "../../data/config.js";
 import { normalizeProxyUrl } from "../../net/proxy.js";
 import type { Logger } from "../../logger.js";
 import type { BotDatabase } from "../../data/database.js";
@@ -174,6 +174,26 @@ export function createBotRouter(
         voiceDucking.volumePercent <= 100
       ) {
         config.voiceDucking.volumePercent = voiceDucking.volumePercent;
+      }
+      // Trigger threshold (dBFS) and confirmation window (ms): same
+      // merge-only-valid-fields contract as the two fields above. Ranges
+      // come from VOICE_DUCKING_RANGES so loadConfig and this endpoint can
+      // never drift apart.
+      if (
+        typeof voiceDucking.thresholdDbfs === "number" &&
+        Number.isFinite(voiceDucking.thresholdDbfs) &&
+        voiceDucking.thresholdDbfs >= VOICE_DUCKING_RANGES.thresholdDbfs.min &&
+        voiceDucking.thresholdDbfs <= VOICE_DUCKING_RANGES.thresholdDbfs.max
+      ) {
+        config.voiceDucking.thresholdDbfs = voiceDucking.thresholdDbfs;
+      }
+      if (
+        typeof voiceDucking.confirmMs === "number" &&
+        Number.isFinite(voiceDucking.confirmMs) &&
+        voiceDucking.confirmMs >= VOICE_DUCKING_RANGES.confirmMs.min &&
+        voiceDucking.confirmMs <= VOICE_DUCKING_RANGES.confirmMs.max
+      ) {
+        config.voiceDucking.confirmMs = voiceDucking.confirmMs;
       }
     }
 

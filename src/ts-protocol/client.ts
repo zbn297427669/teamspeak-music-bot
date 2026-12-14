@@ -102,10 +102,14 @@ export interface TS3PluginCommand {
 }
 
 /** Lightweight voice-packet signal used for activity detection. The encoded
- * payload is intentionally not forwarded beyond this protocol wrapper. */
+ * payload rides along so the ducking controller can measure its energy; it is
+ * never forwarded past the bot layer. */
 export interface TS3VoiceActivity {
   clientId: number;
   codec: number;
+  /** Encoded frame payload. Empty when the speaker stopped talking — the
+   * end-of-speech marker, not a frame to decode. */
+  data: Uint8Array;
   /** Stable TeamSpeak identity when the sender is present in the client view. */
   clientUid?: string;
 }
@@ -353,6 +357,7 @@ export class TS3Client extends EventEmitter {
       const activity: TS3VoiceActivity = {
         clientId: voiceClientId,
         codec: voice.codec,
+        data: voice.data,
         ...(clientUid ? { clientUid } : {}),
       };
       this.emit("voiceActivity", activity);

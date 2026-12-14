@@ -15,6 +15,7 @@ import { createPermissionStore } from "../../data/permissions.js";
 import { createBotRouter } from "./bot.js";
 import {
   getDefaultConfig,
+  DEFAULT_VOICE_DUCKING,
   type BotConfig,
   type JellyfinConfig,
   type VoiceDuckingConfig,
@@ -100,7 +101,7 @@ describe("bot router /settings", () => {
   it("GET /settings includes voiceDucking with safe defaults", async () => {
     const res = await request(app).get("/api/bot/settings").set("Cookie", cookie);
     expect(res.status).toBe(200);
-    expect(res.body.voiceDucking).toEqual({ enabled: false, volumePercent: 30 });
+    expect(res.body.voiceDucking).toEqual({ ...DEFAULT_VOICE_DUCKING });
   });
 
   it("GET /settings includes ignoreClientsForOccupancy (default [])", async () => {
@@ -115,45 +116,131 @@ describe("bot router /settings", () => {
       .set("Cookie", cookie)
       .send({ voiceDucking: { enabled: true } });
     expect(enable.status).toBe(200);
-    expect(enable.body.voiceDucking).toEqual({ enabled: true, volumePercent: 30 });
+    expect(enable.body.voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+    });
 
     const setVolume = await request(app)
       .post("/api/bot/settings")
       .set("Cookie", cookie)
       .send({ voiceDucking: { volumePercent: 42.5 } });
     expect(setVolume.status).toBe(200);
-    expect(config.voiceDucking).toEqual({ enabled: true, volumePercent: 42.5 });
+    expect(config.voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+      volumePercent: 42.5,
+    });
 
     for (const bot of fakeBots) {
       expect(bot.voiceDuckingCalls).toEqual([
-        { enabled: true, volumePercent: 30 },
-        { enabled: true, volumePercent: 42.5 },
+        { ...DEFAULT_VOICE_DUCKING, enabled: true },
+        { ...DEFAULT_VOICE_DUCKING, enabled: true, volumePercent: 42.5 },
       ]);
     }
 
     const persisted = JSON.parse(readFileSync(configPath, "utf-8"));
-    expect(persisted.voiceDucking).toEqual({ enabled: true, volumePercent: 42.5 });
+    expect(persisted.voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+      volumePercent: 42.5,
+    });
     const followUp = await request(app).get("/api/bot/settings").set("Cookie", cookie);
-    expect(followUp.body.voiceDucking).toEqual({ enabled: true, volumePercent: 42.5 });
+    expect(followUp.body.voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+      volumePercent: 42.5,
+    });
+  });
+
+  it("POST /settings partial-merges thresholdDbfs and confirmMs independently", async () => {
+    const setThreshold = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ voiceDucking: { enabled: true, thresholdDbfs: -35 } });
+    expect(setThreshold.status).toBe(200);
+    expect(setThreshold.body.voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+      thresholdDbfs: -35,
+    });
+
+    // confirmMs alone: the threshold set above must survive.
+    const setConfirm = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ voiceDucking: { confirmMs: 300 } });
+    expect(setConfirm.status).toBe(200);
+    expect(config.voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+      thresholdDbfs: -35,
+      confirmMs: 300,
+    });
+    for (const bot of fakeBots) {
+      expect(bot.voiceDuckingCalls).toHaveLength(2);
+      expect(bot.voiceDuckingCalls[1]).toEqual({
+        ...DEFAULT_VOICE_DUCKING,
+        enabled: true,
+        thresholdDbfs: -35,
+        confirmMs: 300,
+      });
+    }
+
+    const persisted = JSON.parse(readFileSync(configPath, "utf-8"));
+    expect(persisted.voiceDucking.confirmMs).toBe(300);
+  });
+
+  it("POST /settings ignores out-of-range trigger fields but accepts boundaries", async () => {
+    config.voiceDucking = { ...DEFAULT_VOICE_DUCKING, enabled: true };
+
+    const tooQuiet = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ voiceDucking: { thresholdDbfs: -101, confirmMs: 1001 } });
+    expect(tooQuiet.status).toBe(200);
+    expect(config.voiceDucking).toEqual({ ...DEFAULT_VOICE_DUCKING, enabled: true });
+
+    const boundaries = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ voiceDucking: { thresholdDbfs: 0, confirmMs: 0 } });
+    expect(boundaries.status).toBe(200);
+    expect(config.voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+      thresholdDbfs: 0,
+      confirmMs: 0,
+    });
   });
 
   it("POST /settings ignores malformed voiceDucking fields and non-object blocks", async () => {
-    config.voiceDucking = { enabled: true, volumePercent: 25 };
+    config.voiceDucking = { ...DEFAULT_VOICE_DUCKING, enabled: true, volumePercent: 25 };
     const invalidFields = await request(app)
       .post("/api/bot/settings")
       .set("Cookie", cookie)
       .send({ voiceDucking: { enabled: "yes", volumePercent: 101 } });
     expect(invalidFields.status).toBe(200);
-    expect(config.voiceDucking).toEqual({ enabled: true, volumePercent: 25 });
+    expect(config.voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+      volumePercent: 25,
+    });
 
     const arrayBlock = await request(app)
       .post("/api/bot/settings")
       .set("Cookie", cookie)
       .send({ voiceDucking: [{ enabled: false, volumePercent: 0 }] });
     expect(arrayBlock.status).toBe(200);
-    expect(config.voiceDucking).toEqual({ enabled: true, volumePercent: 25 });
+    expect(config.voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+      volumePercent: 25,
+    });
     for (const bot of fakeBots) {
-      expect(bot.voiceDuckingCalls).toEqual([{ enabled: true, volumePercent: 25 }]);
+      expect(bot.voiceDuckingCalls).toEqual([
+        { ...DEFAULT_VOICE_DUCKING, enabled: true, volumePercent: 25 },
+      ]);
     }
   });
 

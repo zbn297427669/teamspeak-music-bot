@@ -32,6 +32,7 @@ import { SHARED_QUEUE_OWNER, type BotDatabase, type ProfileConfig, type StoredSo
 import {
   isProviderEnabled,
   defaultPlatform,
+  DEFAULT_VOICE_DUCKING,
   type BotConfig,
   type SpotifyConfig,
   type VoiceDuckingConfig,
@@ -374,7 +375,7 @@ export class BotInstance extends EventEmitter {
     this.player = new AudioPlayer(this.logger);
     this.voiceDucking = new VoiceDuckingController(
       this.player,
-      this.config.voiceDucking ?? { enabled: false, volumePercent: 30 },
+      this.config.voiceDucking ?? { ...DEFAULT_VOICE_DUCKING },
     );
     this.managedVoiceClients =
       options.managedVoiceClients ?? new ManagedVoiceClientRegistry();
@@ -668,7 +669,18 @@ export class BotInstance extends EventEmitter {
       ) {
         return;
       }
-      this.voiceDucking.handleVoiceActivity(activity.clientId);
+      // The frame payload (and its codec) lets the controller classify the
+      // packet — energy threshold, confirmation window, end-of-speech marker.
+      // Events without a payload (hand-built in tests) keep the historical
+      // unconditional behaviour.
+      if (activity.data) {
+        this.voiceDucking.handleVoiceActivity(activity.clientId, {
+          data: activity.data,
+          codec: activity.codec,
+        });
+      } else {
+        this.voiceDucking.handleVoiceActivity(activity.clientId);
+      }
     });
 
     // React near-instantly to channel membership changes. The 30s idle

@@ -243,6 +243,64 @@ describe("BotInstance voice-ducking lifecycle integration", () => {
     expect(handleVoiceActivity).toHaveBeenCalledWith(21);
   });
 
+  it("forwards the voice payload and codec so the controller can classify frames", () => {
+    const tsClient = new EventEmitter();
+    const handleVoiceActivity = vi.fn();
+    const ctx = {
+      tsClient,
+      connected: true,
+      managedVoiceClients: new ManagedVoiceClientRegistry(),
+      voiceServerScope: { host: "voice.example.com", voicePort: 9987 },
+      voiceDucking: {
+        handleVoiceActivity,
+        removeSpeaker: vi.fn(),
+        reset: vi.fn(),
+      },
+    } as Record<string, any>;
+
+    (BotInstance.prototype as any).setupTsEvents.call(ctx);
+
+    const data = new Uint8Array([0xfc, 0x70]);
+    tsClient.emit("voiceActivity", { clientId: 21, codec: 5, data });
+    expect(handleVoiceActivity).toHaveBeenCalledTimes(1);
+    expect(handleVoiceActivity).toHaveBeenCalledWith(21, { data, codec: 5 });
+
+    // End-of-speech markers ride the same path: the controller needs to see
+    // the empty payload to release the duck early.
+    const endMarker = new Uint8Array(0);
+    tsClient.emit("voiceActivity", { clientId: 22, codec: 4, data: endMarker });
+    expect(handleVoiceActivity).toHaveBeenLastCalledWith(22, { data: endMarker, codec: 4 });
+  });
+
+  it("still filters managed bot voice packets that carry a payload", () => {
+    const tsClient = new EventEmitter();
+    const managedVoiceClients = new ManagedVoiceClientRegistry();
+    const voiceServerScope = { host: "voice.example.com", voicePort: 9987 };
+    managedVoiceClients.register(voiceServerScope, 22, {}, "bot-uid=");
+    const handleVoiceActivity = vi.fn();
+    const ctx = {
+      tsClient,
+      connected: true,
+      managedVoiceClients,
+      voiceServerScope,
+      voiceDucking: {
+        handleVoiceActivity,
+        removeSpeaker: vi.fn(),
+        reset: vi.fn(),
+      },
+    } as Record<string, any>;
+
+    (BotInstance.prototype as any).setupTsEvents.call(ctx);
+
+    tsClient.emit("voiceActivity", {
+      clientId: 22,
+      codec: 5,
+      data: new Uint8Array([1]),
+      clientUid: "bot-uid=",
+    });
+    expect(handleVoiceActivity).not.toHaveBeenCalled();
+  });
+
   it("keeps a disconnecting bot registered during the in-flight packet grace", () => {
     vi.useFakeTimers();
     try {

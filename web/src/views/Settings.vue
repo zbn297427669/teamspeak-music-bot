@@ -960,7 +960,7 @@
       <label class="profile-toggle behavior-toggle">
         <div class="profile-toggle-text">
           <div class="profile-toggle-label">语音闪避</div>
-          <div class="profile-toggle-hint">检测到其他客户端说话时自动压低音乐音量，说话结束后恢复。默认关闭。</div>
+          <div class="profile-toggle-hint">检测到其他客户端清晰说话时自动压低音乐音量，说话结束后恢复；键盘声、环境噪音等瞬时动静不会触发。默认关闭。</div>
         </div>
         <input
           v-model="voiceDuckingEnabled"
@@ -1006,6 +1006,90 @@
             <span class="voice-ducking-unit">%</span>
             <button class="btn-primary" :disabled="voiceDuckingControlsDisabled" @click="saveVoiceDucking">
               {{ !voiceDuckingLoaded ? '加载设置…' : voiceDuckingSaving ? '保存中…' : '保存比例' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting-row voice-ducking-volume">
+        <div class="setting-label">
+          <Icon icon="mdi:waves" class="setting-icon" />
+          <div>
+            <div>触发阈值</div>
+            <div class="voice-ducking-hint">
+              语音能量需达到该分贝值（dBFS，负数）才算「有人说话」。调低（更负）可过滤风扇、远处键盘声等背景噪音，调高（接近 0）更灵敏。默认 -50。
+            </div>
+          </div>
+        </div>
+        <div class="voice-ducking-controls">
+          <input
+            v-model.number="voiceDuckingThresholdDbfs"
+            type="range"
+            min="-100"
+            max="0"
+            step="1"
+            class="voice-ducking-range"
+            :disabled="voiceDuckingControlsDisabled"
+            aria-label="语音触发阈值（dBFS）"
+          />
+          <div class="prefix-input-wrap">
+            <input
+              v-model.number="voiceDuckingThresholdDbfs"
+              type="number"
+              min="-100"
+              max="0"
+              step="1"
+              class="input input-sm"
+              style="max-width:80px"
+              :disabled="voiceDuckingControlsDisabled"
+              aria-label="语音触发阈值（dBFS）"
+              @blur="normalizeVoiceDuckingThreshold"
+            />
+            <span class="voice-ducking-unit">dBFS</span>
+            <button class="btn-primary" :disabled="voiceDuckingControlsDisabled" @click="saveVoiceDucking">
+              {{ !voiceDuckingLoaded ? '加载设置…' : voiceDuckingSaving ? '保存中…' : '保存阈值' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting-row voice-ducking-volume">
+        <div class="setting-label">
+          <Icon icon="mdi:timer-outline" class="setting-icon" />
+          <div>
+            <div>确认时长</div>
+            <div class="voice-ducking-hint">
+              超过阈值的声音需持续此时长（毫秒）才开始压低音量，碰麦、键盘声等瞬时单包不会触发。设为 0 恢复即时闪避。默认 200。
+            </div>
+          </div>
+        </div>
+        <div class="voice-ducking-controls">
+          <input
+            v-model.number="voiceDuckingConfirmMs"
+            type="range"
+            min="0"
+            max="1000"
+            step="10"
+            class="voice-ducking-range"
+            :disabled="voiceDuckingControlsDisabled"
+            aria-label="闪避确认时长（毫秒）"
+          />
+          <div class="prefix-input-wrap">
+            <input
+              v-model.number="voiceDuckingConfirmMs"
+              type="number"
+              min="0"
+              max="1000"
+              step="10"
+              class="input input-sm"
+              style="max-width:80px"
+              :disabled="voiceDuckingControlsDisabled"
+              aria-label="闪避确认时长（毫秒）"
+              @blur="normalizeVoiceDuckingConfirmMs"
+            />
+            <span class="voice-ducking-unit">ms</span>
+            <button class="btn-primary" :disabled="voiceDuckingControlsDisabled" @click="saveVoiceDucking">
+              {{ !voiceDuckingLoaded ? '加载设置…' : voiceDuckingSaving ? '保存中…' : '保存时长' }}
             </button>
           </div>
         </div>
@@ -2041,8 +2125,12 @@ const autoPauseOnEmpty = ref(false);
 // 占用忽略名单：每行一个 UID / 昵称，保存时按行拆分、去空白、去空行。
 const ignoreClientsText = ref('');
 // Voice ducking defaults OFF and retains 30% of the configured player volume.
+// 触发阈值 (dBFS) + 确认时长 (ms)：只有持续、足够响的声音才压低音乐，
+// 键盘声/碰麦等瞬时动静不再触发（与后端 DEFAULT_VOICE_DUCKING 保持一致）。
 const voiceDuckingEnabled = ref(false);
 const voiceDuckingVolumePercent = ref(30);
+const voiceDuckingThresholdDbfs = ref(-50);
+const voiceDuckingConfirmMs = ref(200);
 const voiceDuckingLoaded = ref(false);
 const voiceDuckingSaving = ref(false);
 const voiceDuckingControlsDisabled = computed(
@@ -2050,7 +2138,7 @@ const voiceDuckingControlsDisabled = computed(
 );
 const voiceDuckingMessage = ref('');
 const voiceDuckingMessageTone = ref<'ok' | 'warn'>('ok');
-let savedVoiceDucking = { enabled: false, volumePercent: 30 };
+let savedVoiceDucking = { enabled: false, volumePercent: 30, thresholdDbfs: -50, confirmMs: 200 };
 let voiceDuckingRequestRevision = 0;
 const localAudioEnabled = ref(true);
 // Saved-queues + play-keeps-queue toggles (#119), both default OFF.
@@ -2068,17 +2156,52 @@ function normalizeVoiceDuckingVolume(): number {
   return voiceDuckingVolumePercent.value;
 }
 
+// 与后端 VOICE_DUCKING_RANGES 一致：阈值 -100..0 dBFS，确认时长 0..1000 ms。
+function normalizeVoiceDuckingThreshold(): number {
+  const raw = voiceDuckingThresholdDbfs.value as number | string;
+  const value = raw === '' ? Number.NaN : Number(raw);
+  voiceDuckingThresholdDbfs.value = Number.isFinite(value)
+    ? Math.min(0, Math.max(-100, value))
+    : savedVoiceDucking.thresholdDbfs;
+  return voiceDuckingThresholdDbfs.value;
+}
+
+function normalizeVoiceDuckingConfirmMs(): number {
+  const raw = voiceDuckingConfirmMs.value as number | string;
+  const value = raw === '' ? Number.NaN : Number(raw);
+  voiceDuckingConfirmMs.value = Number.isFinite(value)
+    ? Math.min(1000, Math.max(0, value))
+    : savedVoiceDucking.confirmMs;
+  return voiceDuckingConfirmMs.value;
+}
+
 function applyVoiceDuckingConfig(config: unknown) {
   if (!config || typeof config !== 'object') return;
-  const value = config as { enabled?: unknown; volumePercent?: unknown };
+  const value = config as {
+    enabled?: unknown;
+    volumePercent?: unknown;
+    thresholdDbfs?: unknown;
+    confirmMs?: unknown;
+  };
   voiceDuckingEnabled.value = typeof value.enabled === 'boolean' ? value.enabled : false;
   const percent = value.volumePercent;
   voiceDuckingVolumePercent.value = typeof percent === 'number' && Number.isFinite(percent)
     ? Math.min(100, Math.max(0, percent))
     : 30;
+  // 旧服务端/旧配置可能没有这两个字段：按默认值处理（与 loadConfig 相同口径）。
+  const threshold = value.thresholdDbfs;
+  voiceDuckingThresholdDbfs.value = typeof threshold === 'number' && Number.isFinite(threshold)
+    ? Math.min(0, Math.max(-100, threshold))
+    : -50;
+  const confirm = value.confirmMs;
+  voiceDuckingConfirmMs.value = typeof confirm === 'number' && Number.isFinite(confirm)
+    ? Math.min(1000, Math.max(0, confirm))
+    : 200;
   savedVoiceDucking = {
     enabled: voiceDuckingEnabled.value,
     volumePercent: voiceDuckingVolumePercent.value,
+    thresholdDbfs: voiceDuckingThresholdDbfs.value,
+    confirmMs: voiceDuckingConfirmMs.value,
   };
 }
 
@@ -2157,6 +2280,8 @@ async function saveVoiceDucking() {
   const submitted = {
     enabled: voiceDuckingEnabled.value,
     volumePercent: normalizeVoiceDuckingVolume(),
+    thresholdDbfs: normalizeVoiceDuckingThreshold(),
+    confirmMs: normalizeVoiceDuckingConfirmMs(),
   };
   try {
     const res = await axios.post('/api/bot/settings', { voiceDucking: submitted });

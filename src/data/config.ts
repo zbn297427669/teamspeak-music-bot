@@ -59,7 +59,39 @@ export interface VoiceDuckingConfig {
   enabled: boolean;
   /** Percentage of the normal playback volume retained while someone speaks. */
   volumePercent: number;
+  /**
+   * Minimum speech energy for an incoming voice frame to count as "someone
+   * is talking", in dBFS (negative; 0 = full scale). Frames quieter than
+   * this — fan noise, hum, a keyboard across the room — never trigger
+   * ducking. Default -50.
+   */
+  thresholdDbfs: number;
+  /**
+   * How long above-threshold audio must persist (ms) before ducking starts.
+   * Momentary noises (a bumped mic, a keyboard click) do not last this long,
+   * so they no longer duck the music. 0 restores the legacy instant attack.
+   * Default 200.
+   */
+  confirmMs: number;
 }
+
+/** Safe voice-ducking defaults shared by getDefaultConfig(), loadConfig()
+ * sanitization and every caller that needs a complete VoiceDuckingConfig. */
+export const DEFAULT_VOICE_DUCKING: VoiceDuckingConfig = {
+  enabled: false,
+  volumePercent: 30,
+  thresholdDbfs: -50,
+  confirmMs: 200,
+};
+
+/** Accepted ranges for the two trigger fields, the single source of truth for
+ * loadConfig(), POST /api/bot/settings and the ducking controller. Values
+ * outside them are treated as invalid (defaults / ignored), never clamped
+ * silently at the persistence layer. */
+export const VOICE_DUCKING_RANGES = {
+  thresholdDbfs: { min: -100, max: 0 },
+  confirmMs: { min: 0, max: 1000 },
+} as const;
 
 /**
  * Providers gated by `enabledProviders`. Not listed here:
@@ -236,10 +268,7 @@ export function getDefaultConfig(): BotConfig {
     // Nobody is ignored by default. Legacy config.json files without the key
     // load as [] (loadConfig sanitizes below).
     ignoreClientsForOccupancy: [],
-    voiceDucking: {
-      enabled: false,
-      volumePercent: 30,
-    },
+    voiceDucking: { ...DEFAULT_VOICE_DUCKING },
     idleTimeoutMinutes: 0,
     localAudioEnabled: true,
     savedQueuesEnabled: false,
@@ -499,6 +528,11 @@ export function loadConfig(path: string): BotConfig {
         ? (rawVoiceDucking as Partial<VoiceDuckingConfig>)
         : {};
     const rawVolumePercent = partialVoiceDucking.volumePercent;
+    // Trigger threshold (dBFS, -100..0) and confirmation window (ms, 0..1000):
+    // legacy config.json files predate both fields and load as the defaults;
+    // out-of-range or non-finite values fall back the same way.
+    const rawThresholdDbfs = partialVoiceDucking.thresholdDbfs;
+    const rawConfirmMs = partialVoiceDucking.confirmMs;
     const voiceDucking: VoiceDuckingConfig = {
       enabled:
         typeof partialVoiceDucking.enabled === "boolean"
@@ -511,6 +545,20 @@ export function loadConfig(path: string): BotConfig {
         rawVolumePercent <= 100
           ? rawVolumePercent
           : defaults.voiceDucking.volumePercent,
+      thresholdDbfs:
+        typeof rawThresholdDbfs === "number" &&
+        Number.isFinite(rawThresholdDbfs) &&
+        rawThresholdDbfs >= VOICE_DUCKING_RANGES.thresholdDbfs.min &&
+        rawThresholdDbfs <= VOICE_DUCKING_RANGES.thresholdDbfs.max
+          ? rawThresholdDbfs
+          : defaults.voiceDucking.thresholdDbfs,
+      confirmMs:
+        typeof rawConfirmMs === "number" &&
+        Number.isFinite(rawConfirmMs) &&
+        rawConfirmMs >= VOICE_DUCKING_RANGES.confirmMs.min &&
+        rawConfirmMs <= VOICE_DUCKING_RANGES.confirmMs.max
+          ? rawConfirmMs
+          : defaults.voiceDucking.confirmMs,
     };
 
     // defaultPlatform → an explicit operator default (issue #126). Keep it only

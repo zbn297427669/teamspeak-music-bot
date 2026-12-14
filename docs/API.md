@@ -162,7 +162,7 @@ interface BotStatus {
   "idleTimeoutMinutes": 30,          // 空闲自动断开,0=不启用
   "autoPauseOnEmpty": true,          // 频道无人自动暂停
   "localAudioEnabled": true,         // 本地音频
-  "voiceDucking": { "enabled": true, "volumePercent": 20 },
+  "voiceDucking": { "enabled": true, "volumePercent": 20, "thresholdDbfs": -50, "confirmMs": 200 },
   "savedQueuesEnabled": true,
   "playKeepsQueue": false,           // !play 是否保留队列
   "adminGroups": [6],

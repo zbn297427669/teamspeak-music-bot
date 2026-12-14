@@ -10,7 +10,7 @@ import {
   renameSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { getDefaultConfig, loadConfig, saveConfig, migrateLegacyConfig, defaultPlatform } from "./config.js";
+import { getDefaultConfig, loadConfig, saveConfig, migrateLegacyConfig, defaultPlatform, DEFAULT_VOICE_DUCKING } from "./config.js";
 
 // Wrap the fs functions config.ts uses in call-through spies so the atomic-write
 // and transient-read-error paths can be observed/forced. Everything else (mkdtemp,
@@ -48,10 +48,12 @@ describe("config", () => {
     expect(config).toEqual(getDefaultConfig());
   });
 
-  it("defaults voice ducking to disabled at 30 percent", () => {
+  it("defaults voice ducking to disabled at 30 percent with a -50 dBFS trigger and 200 ms confirmation", () => {
     expect(getDefaultConfig().voiceDucking).toEqual({
       enabled: false,
       volumePercent: 30,
+      thresholdDbfs: -50,
+      confirmMs: 200,
     });
   });
 
@@ -85,18 +87,28 @@ describe("config", () => {
 
   it("fills voiceDucking defaults for legacy and partial configs", () => {
     const dir = makeTmpDir();
+    // A pre-threshold config.json (no voiceDucking at all, or only some
+    // fields) loads with the full default block, trigger fields included.
     const legacyPath = join(dir, "legacy.json");
     writeFileSync(legacyPath, JSON.stringify({ webPort: 4000 }));
-    expect(loadConfig(legacyPath).voiceDucking).toEqual({
-      enabled: false,
-      volumePercent: 30,
-    });
+    expect(loadConfig(legacyPath).voiceDucking).toEqual({ ...DEFAULT_VOICE_DUCKING });
 
     const partialPath = join(dir, "partial.json");
     writeFileSync(partialPath, JSON.stringify({ voiceDucking: { enabled: true } }));
     expect(loadConfig(partialPath).voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
       enabled: true,
-      volumePercent: 30,
+    });
+
+    const volumeOnlyPath = join(dir, "volume-only.json");
+    writeFileSync(
+      volumeOnlyPath,
+      JSON.stringify({ voiceDucking: { enabled: true, volumePercent: 20 } }),
+    );
+    expect(loadConfig(volumeOnlyPath).voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+      volumePercent: 20,
     });
   });
 
@@ -108,32 +120,90 @@ describe("config", () => {
         path,
         JSON.stringify({ voiceDucking: { enabled: true, volumePercent } }),
       );
-      expect(loadConfig(path).voiceDucking).toEqual({ enabled: true, volumePercent });
+      expect(loadConfig(path).voiceDucking).toEqual({
+        ...DEFAULT_VOICE_DUCKING,
+        enabled: true,
+        volumePercent,
+      });
     }
+
+    // The trigger fields survive on their own, at both range endpoints.
+    const triggerPath = join(dir, "voice-ducking-trigger.json");
+    writeFileSync(
+      triggerPath,
+      JSON.stringify({
+        voiceDucking: { enabled: true, thresholdDbfs: -100, confirmMs: 1000 },
+      }),
+    );
+    expect(loadConfig(triggerPath).voiceDucking).toEqual({
+      ...DEFAULT_VOICE_DUCKING,
+      enabled: true,
+      thresholdDbfs: -100,
+      confirmMs: 1000,
+    });
   });
 
   it("loadConfig strictly sanitizes malformed voiceDucking values", () => {
     const dir = makeTmpDir();
-    const malformed: Array<{ name: string; json: string }> = [
-      { name: "null-block", json: JSON.stringify({ voiceDucking: null }) },
-      { name: "array-block", json: JSON.stringify({ voiceDucking: [true, 10] }) },
-      { name: "string-block", json: JSON.stringify({ voiceDucking: "on" }) },
+    const malformed: Array<{ name: string; json: string; enabledSurvives: boolean }> = [
+      { name: "null-block", json: JSON.stringify({ voiceDucking: null }), enabledSurvives: false },
+      { name: "array-block", json: JSON.stringify({ voiceDucking: [true, 10] }), enabledSurvives: false },
+      { name: "string-block", json: JSON.stringify({ voiceDucking: "on" }), enabledSurvives: false },
       {
         name: "wrong-types",
         json: JSON.stringify({ voiceDucking: { enabled: "yes", volumePercent: "25" } }),
+        enabledSurvives: false,
       },
       {
         name: "below-range",
         json: JSON.stringify({ voiceDucking: { enabled: true, volumePercent: -1 } }),
+        enabledSurvives: true,
       },
       {
         name: "above-range",
         json: JSON.stringify({ voiceDucking: { enabled: true, volumePercent: 101 } }),
+        enabledSurvives: true,
       },
       // JSON.parse("1e309") produces Infinity, exercising the finite-number guard.
       {
         name: "non-finite",
         json: '{"voiceDucking":{"enabled":true,"volumePercent":1e309}}',
+        enabledSurvives: true,
+      },
+      {
+        name: "threshold-wrong-type",
+        json: JSON.stringify({ voiceDucking: { enabled: true, thresholdDbfs: "-45" } }),
+        enabledSurvives: true,
+      },
+      {
+        name: "threshold-above-range",
+        json: JSON.stringify({ voiceDucking: { enabled: true, thresholdDbfs: 1 } }),
+        enabledSurvives: true,
+      },
+      {
+        name: "threshold-below-range",
+        json: JSON.stringify({ voiceDucking: { enabled: true, thresholdDbfs: -101 } }),
+        enabledSurvives: true,
+      },
+      {
+        name: "threshold-non-finite",
+        json: '{"voiceDucking":{"enabled":true,"thresholdDbfs":1e309}}',
+        enabledSurvives: true,
+      },
+      {
+        name: "confirm-negative",
+        json: JSON.stringify({ voiceDucking: { enabled: true, confirmMs: -5 } }),
+        enabledSurvives: true,
+      },
+      {
+        name: "confirm-above-range",
+        json: JSON.stringify({ voiceDucking: { enabled: true, confirmMs: 1001 } }),
+        enabledSurvives: true,
+      },
+      {
+        name: "confirm-wrong-type",
+        json: JSON.stringify({ voiceDucking: { enabled: true, confirmMs: "200" } }),
+        enabledSurvives: true,
       },
     ];
 
@@ -141,10 +211,10 @@ describe("config", () => {
       const path = join(dir, `${testCase.name}.json`);
       writeFileSync(path, testCase.json);
       const loaded = loadConfig(path).voiceDucking;
-      if (testCase.name === "below-range" || testCase.name === "above-range" || testCase.name === "non-finite") {
-        expect(loaded).toEqual({ enabled: true, volumePercent: 30 });
+      if (testCase.enabledSurvives) {
+        expect(loaded).toEqual({ ...DEFAULT_VOICE_DUCKING, enabled: true });
       } else {
-        expect(loaded).toEqual({ enabled: false, volumePercent: 30 });
+        expect(loaded).toEqual({ ...DEFAULT_VOICE_DUCKING });
       }
     }
   });
