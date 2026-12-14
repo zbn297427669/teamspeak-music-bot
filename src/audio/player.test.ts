@@ -94,7 +94,7 @@ describe("buildFfmpegArgs", () => {
     }
   });
 
-  it("includes resilient reconnect flags for all URLs", () => {
+  it("includes resilient reconnect flags for Range-capable CDN URLs", () => {
     const args = buildFfmpegArgs("https://example.com/song.mp3", 0);
     expect(args).toContain("-reconnect");
     expect(args).toContain("-reconnect_streamed");
@@ -103,6 +103,29 @@ describe("buildFfmpegArgs", () => {
     expect(args).toContain("-reconnect_on_http_error");
     const idx = args.indexOf("-reconnect_delay_max");
     expect(Number(args[idx + 1])).toBeGreaterThanOrEqual(30);
+  });
+
+  it("omits internal reconnect flags for NetEase URLs (no-Range CDN: a reconnect restarts at byte 0 and the song starts over)", () => {
+    for (const url of [
+      "http://m701.music.126.net/some/path/song.mp3?vuutv=abc",
+      "https://music.163.com/song/media/outer/url?id=12345.mp3",
+    ]) {
+      const args = buildFfmpegArgs(url, 0);
+      expect(args).not.toContain("-reconnect");
+      expect(args).not.toContain("-reconnect_at_eof");
+      expect(args).not.toContain("-reconnect_streamed");
+      expect(args).not.toContain("-reconnect_delay_max");
+      expect(args).not.toContain("-reconnect_on_network_error");
+      expect(args).not.toContain("-reconnect_on_http_error");
+      // The NetEase Referer/UA header is still required.
+      expect(getHeadersArg(args)).toContain("Referer: https://music.163.com/");
+    }
+  });
+
+  it("keeps reconnect flags for QQ-sourced CDN URLs (Range-capable)", () => {
+    const args = buildFfmpegArgs("https://dl.stream.qqmusic.qq.com/C400song.m4a?vkey=abc", 0);
+    expect(args).toContain("-reconnect");
+    expect(args).toContain("-reconnect_at_eof");
   });
 
   it("sets -reconnect_at_eof 1 (before -i) so long B站 streams resume after premature EOF (#89)", () => {
@@ -538,6 +561,128 @@ function stereoPcm(sample: number, frames = 2): Buffer {
   }
   return pcm;
 }
+
+// Post-resume underrun guard (#online-resume-latency): while a channel sits
+// empty the player is paused with FFmpeg alive but backpressured, so the
+// upstream connection can die silently. After a resume, RESUME_UNDERRUN_LIMIT
+// (150) consecutive dry ticks — not the 3000-tick (~60s) stall watchdog — end
+// the track so the orchestrator's fresh-URL recovery takes over within seconds.
+describe("AudioPlayer post-resume underrun guard", () => {
+  // EventEmitter + PassThrough pipes, never a real process. pid: undefined
+  // keeps forceCleanup() a no-op (globalActivePids never learns the pid).
+  function stubChild() {
+    return Object.assign(new EventEmitter(), {
+      pid: undefined,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    });
+  }
+
+  function dryAttempts(player: AudioPlayer): number {
+    return (player as unknown as { emptyFrameAttempts: number }).emptyFrameAttempts;
+  }
+
+  function armFakeClock(): void {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  }
+
+  function restartLoopUnderFakeClock(player: AudioPlayer): void {
+    const internal = player as unknown as { frameLoopRunning: boolean; startFrameLoop(): void };
+    internal.frameLoopRunning = false;
+    internal.startFrameLoop();
+  }
+
+  it("ends a dead stream at 150 dry ticks (~3s) after resume, far from the end", () => {
+    vi.mocked(spawn).mockReturnValueOnce(stubChild() as unknown as ChildProcess);
+    const player = new AudioPlayer(silentLogger);
+    let ended = false;
+    player.on("trackEnd", () => { ended = true; });
+    try {
+      // 10-minute song: elapsed stays far from the end, so the OLD code would
+      // wait MAX_STALL_ATTEMPTS (3000 ticks, ~60s) before ending the track.
+      player.play("https://cdn.example/audio", 0, 600);
+      player.pause();
+      armFakeClock();
+      restartLoopUnderFakeClock(player);
+      player.resume(); // arms the 15s grace window at fake-clock time 0
+
+      vi.advanceTimersByTime(20 * 149);
+      expect(ended).toBe(false);
+      expect(dryAttempts(player)).toBe(149);
+
+      vi.advanceTimersByTime(20); // tick 150: RESUME_UNDERRUN_LIMIT reached
+      expect(ended).toBe(true);
+      expect(dryAttempts(player)).toBe(150);
+      expect(player.getState()).toBe("idle");
+    } finally {
+      vi.useRealTimers();
+      player.stop();
+    }
+  });
+
+  it("does not false-trigger while a resumed stream keeps delivering audio", async () => {
+    const child = stubChild();
+    vi.mocked(spawn).mockReturnValueOnce(child as unknown as ChildProcess);
+    const player = new AudioPlayer(silentLogger);
+    let ended = false;
+    let frames = 0;
+    player.on("trackEnd", () => { ended = true; });
+    player.on("frame", () => frames++);
+    try {
+      player.play("https://cdn.example/audio", 0, 600);
+      player.pause();
+      armFakeClock();
+      restartLoopUnderFakeClock(player);
+      player.resume();
+
+      // 30s of fake time — twice the grace window — with the "upstream"
+      // delivering 12 frames per 10 consumed. Data delivery through the
+      // PassThrough needs real event-loop turns, hence the async advance.
+      for (let i = 0; i < 30; i++) {
+        child.stdout.write(Buffer.alloc(12 * 3840));
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      expect(ended).toBe(false);
+      expect(player.getState()).toBe("playing");
+      expect(frames).toBeGreaterThan(250);
+      expect(dryAttempts(player)).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      player.stop();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+  });
+
+  it("reverts to the long stall watchdog once the grace window has expired", () => {
+    vi.mocked(spawn).mockReturnValueOnce(stubChild() as unknown as ChildProcess);
+    const player = new AudioPlayer(silentLogger);
+    let ended = false;
+    player.on("trackEnd", () => { ended = true; });
+    try {
+      player.play("https://cdn.example/audio", 0, 600);
+      player.pause();
+      armFakeClock();
+      restartLoopUnderFakeClock(player);
+      player.resume();
+      // Simulate the grace window having expired without burning 15s of fake
+      // time: the short limit must no longer apply afterwards.
+      (player as unknown as { resumeGraceUntil: number }).resumeGraceUntil = 0;
+
+      vi.advanceTimersByTime(20 * 150);
+      expect(ended).toBe(false); // 150 dry ticks would end it inside the grace
+      expect(dryAttempts(player)).toBe(150);
+
+      vi.advanceTimersByTime(20 * 2850); // ticks 151..3000
+      expect(ended).toBe(true);
+      expect(dryAttempts(player)).toBe(3000); // MAX_STALL_ATTEMPTS, as before
+      expect(player.getState()).toBe("idle");
+    } finally {
+      vi.useRealTimers();
+      player.stop();
+    }
+  });
+});
 
 describe("AudioPlayer transient ducking gain", () => {
   it("layers ducking on the PCM path without changing the user's base volume", () => {

@@ -1024,6 +1024,13 @@ export class BotInstance extends EventEmitter {
       userCount,
     );
     if (action === "pause") {
+      // Instrumentation: the occupancy path was previously silent, so resume
+      // latency reports ("回来之后半天才响") had no timestamps to measure
+      // against. Log the trigger, the listener count and the playback position.
+      this.logger.info(
+        { userCount, elapsed: Math.round(this.player.getElapsed()) },
+        "Auto-paused: channel empty",
+      );
       this.player.pause();
       // Occupancy paths drive player.pause()/resume() DIRECTLY (bypassing the
       // cmd handlers), so they must ALSO stop/resume the sidecar — else it
@@ -1035,6 +1042,10 @@ export class BotInstance extends EventEmitter {
       this.autoPaused = true;
       this.emit("stateChange");
     } else if (action === "resume") {
+      this.logger.info(
+        { userCount, elapsed: Math.round(this.player.getElapsed()) },
+        "Auto-resumed: listener returned",
+      );
       this.player.resume();
       if (this.queue.current()?.platform === "spotify") {
         this.spotifyController.resume().catch((err) =>
