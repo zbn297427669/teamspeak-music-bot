@@ -1040,12 +1040,12 @@ describe("BotInstance.playNext — spotify teardown on queue exhaust (R3-6)", ()
 describe("BotInstance.handleOccupancy — spotify auto-pause delegation (C4)", () => {
   function makeOccupancyCtx(currentPlatform: string, state: string) {
     return {
-      player: { getState: () => state, pause: vi.fn(), resume: vi.fn() },
+      player: { getState: () => state, pause: vi.fn(), resume: vi.fn(), getElapsed: () => 0 },
       spotifyController: { pause: vi.fn(async () => {}), resume: vi.fn(async () => {}) },
       queue: { current: vi.fn(() => ({ platform: currentPlatform })) },
       config: { autoPauseOnEmpty: true },
       autoPaused: false,
-      logger: { warn: vi.fn() },
+      logger: { warn: vi.fn(), info: vi.fn() },
       emit: vi.fn(),
       _scheduleIdleCheck: vi.fn(),
       _cancelIdleTimer: vi.fn(),
@@ -1074,6 +1074,23 @@ describe("BotInstance.handleOccupancy — spotify auto-pause delegation (C4)", (
     handleOccupancy.call(ctx, 0);
     expect(ctx.player.pause).toHaveBeenCalledTimes(1);
     expect(ctx.spotifyController.pause).not.toHaveBeenCalled();
+  });
+
+  it("logs auto-pause and auto-resume at info level so resume latency is measurable in production logs", () => {
+    const ctx = makeOccupancyCtx("netease", "playing");
+    handleOccupancy.call(ctx, 0);
+    expect(ctx.logger.info).toHaveBeenCalledWith(
+      { userCount: 0, elapsed: 0 },
+      "Auto-paused: channel empty",
+    );
+
+    const resumeCtx = makeOccupancyCtx("netease", "paused");
+    resumeCtx.autoPaused = true;
+    handleOccupancy.call(resumeCtx, 1);
+    expect(resumeCtx.logger.info).toHaveBeenCalledWith(
+      { userCount: 1, elapsed: 0 },
+      "Auto-resumed: listener returned",
+    );
   });
 });
 
