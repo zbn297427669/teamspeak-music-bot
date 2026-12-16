@@ -52,6 +52,11 @@ export interface LocalRadioStation extends RadioStation {
   /** ISO timestamp of when the star was last set. Orders the pinned strip
    *  newest-first; rows from before this field simply sort last. */
   favoritedAt?: string;
+  /** B站直播台专用：上一次**成功**拉取「标题 · UP名」的时刻（epoch 毫秒）。
+   *  缺省 = 从未拉过（旧记录、或最近一次拉取失败）——台名节流层据此在下次
+   *  起播补拉（见 music/bili-name-sync.ts）。数字而非日期串：JSON 跨平台
+   *  稳定，手改文件也不会有时区歧义。 */
+  biliNameFetchedAt?: number;
 }
 
 export interface ParsedStation {
@@ -331,6 +336,23 @@ export class LocalRadioStore {
     const index = current.findIndex((s) => s.stationuuid === stationuuid);
     if (index < 0) return false;
     current[index] = { ...current[index], favicon: cover.trim() };
+    this.write(current);
+    return true;
+  }
+
+  /**
+   * 【本地新增】更新 B站直播台的显示名与「名称上次拉取时间」。
+   *
+   * 台名节流层（music/bili-name-sync.ts）成功拉到「标题 · UP名」后调用：
+   * 只改 `name` 与 `biliNameFetchedAt` 两个字段，其余记录原样保留。时间戳
+   * 是 epoch 毫秒数字（旧记录没有该字段 = 从未拉过，list() 读回 undefined）。
+   * 返回 false 表示台不存在（已删除等），调用方忽略即可。
+   */
+  setBiliName(stationuuid: string, name: string, fetchedAtMs: number): boolean {
+    const current = this.list();
+    const index = current.findIndex((s) => s.stationuuid === stationuuid);
+    if (index < 0) return false;
+    current[index] = { ...current[index], name, biliNameFetchedAt: fetchedAtMs };
     this.write(current);
     return true;
   }

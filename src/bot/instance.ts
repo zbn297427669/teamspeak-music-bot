@@ -14,7 +14,6 @@ import { RISK_CONTROL_CODE, RiskControlError, toPlayFailure } from "../music/pro
 import { PlayQueue, PlayMode, type QueuedSong } from "../audio/queue.js";
 import type { MusicProvider, Platform, PlayFailure, Song, SongUrlResult } from "../music/provider.js";
 import { musicRequestError } from "../music/request-error.js";
-import { biliDisplayName } from "../music/bilibili-live.js";
 import {
   parseCommand,
   canRunCommand,
@@ -211,12 +210,14 @@ export interface BotInstanceOptions {
     oauth?: SpotifyOAuth;
   }) => SpotifyController;
   /**
-   * 【本地新增】B站直播解析器：起播成功后异步同步「标题 · UP名」显示名。
-   * 结构化类型（只取 fetchRoomInfo），所以测试可传假件、真实 BiliLiveResolver
-   * 直接可用；缺席 = 不做名称同步（保持原台名）。
+   * 【本地新增】B站直播台名节流刷新（结构化子集：只取 refreshAtPlayback）。
+   * 起播成功后调用：距该台名称上次成功拉取 ≥ 刷新间隔（默认 24h）才在后台
+   * 刷新一次持久化台名 + 时间戳，未满间隔零接口调用；不再改写 now_playing
+   * （队列条目显示名跟随台名）。真实 BiliStationNameSync 直接可用；缺席 =
+   * 不做名称刷新。方法契约：同步返回、永不 throw、绝不阻塞播放。
    */
-  biliLiveResolver?: {
-    fetchRoomInfo(roomId: string): Promise<{ title: string; anchorName: string } | null>;
+  biliNameSync?: {
+    refreshAtPlayback(stationuuid: string, roomId: string): void;
   };
   /**
    * 【本地新增】死台健康层：失败计数（解析失败/超时、秒断）、判死阈值
@@ -402,10 +403,10 @@ export class BotInstance extends EventEmitter {
   /** Debounce handle for the live-queue snapshot writer (Feature 2, #119). */
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
   /**
-   * 【本地新增】B站直播解析器（结构化，只取 fetchRoomInfo）。起播成功后异步把
-   * 直播间显示名同步成「标题 · UP名」；null = 不同步。见 BotInstanceOptions。
+   * 【本地新增】B站直播台名节流刷新（结构化，只取 refreshAtPlayback）。起播
+   * 成功后按 24h 节流在后台刷新持久化台名；null = 不刷新。见 BotInstanceOptions。
    */
-  private biliLiveResolver: BotInstanceOptions["biliLiveResolver"] | null = null;
+  private biliNameSync: BotInstanceOptions["biliNameSync"] | null = null;
   /**
    * 【本地新增】最近一次直播放弃重连的原因，供死台健康层区分「未开播（不计）」与
    * 「解析硬失败/直播已结束（计）」。每次起播重置为 null。
@@ -434,7 +435,7 @@ export class BotInstance extends EventEmitter {
     this.config = options.config;
     this.logger = options.logger.child({ botId: this.id });
     this.avatarStore = options.avatarStore;
-    this.biliLiveResolver = options.biliLiveResolver ?? null;
+    this.biliNameSync = options.biliNameSync ?? null;
     this.stationHealth = options.stationHealth ?? null;
 
     this.tsClient = new TS3Client(options.tsOptions, this.logger);
@@ -1797,8 +1798,10 @@ export class BotInstance extends EventEmitter {
       }
       song.url = result.url;
       this.currentStream = { song, url: result.url, quality: selectedQuality, isTrial: result.trialDuration !== undefined };
-      // B站直播：起播成功后异步同步「标题 · UP名」显示名（绝不阻塞播放）。
-      if (result.biliLiveRoomId) void this.syncBiliLiveStationName(song, result.biliLiveRoomId);
+      // B站直播：起播成功后触发送台名节流刷新（距上次拉取 ≥ 24h 才在后台拉一次，
+      // 只更新持久化台名 + 时间戳，不再写 now_playing）。契约：同步返回、永不
+      // throw、绝不阻塞播放；缺席 biliNameSync = 不刷新。
+      if (result.biliLiveRoomId) this.biliNameSync?.refreshAtPlayback(song.id, result.biliLiveRoomId);
     } catch (err) {
       if (isCancelled()) return false;
       this.logger.error({ err, songId: song.id }, "Failed to resolve URL");
@@ -1840,25 +1843,6 @@ export class BotInstance extends EventEmitter {
     // the profile manager's generation checks discard superseded updates.
     void this.syncProfileToSong(song);
     return true;
-  }
-
-  /**
-   * 【本地新增】B站直播间名称同步：起播成功后拉房间当前标题 + UP主名，把队列
-   * 条目显示名更新为「标题 · UP名」。单边失败退化只用另一半，都失败保持原台名；
-   * 任何异常只记日志——绝不阻塞或影响播放（调用方是 fire-and-forget）。
-   */
-  private async syncBiliLiveStationName(song: QueuedSong, roomId: string): Promise<void> {
-    try {
-      const info = await this.biliLiveResolver?.fetchRoomInfo(roomId);
-      if (!info) return;
-      const display = biliDisplayName(info, song.name);
-      if (!display || display === song.name) return;
-      if (this.queue.current() !== song) return; // 已被切走：不改旧条目的名字
-      song.name = display;
-      this.emit("stateChange");
-    } catch (err) {
-      this.logger.warn({ err, roomId, songId: song.id }, "B站直播间名称同步失败 — 保持原名");
-    }
   }
 
   private static readonly RESUMABLE_PLATFORMS: ReadonlySet<Platform> = new Set(["bilibili", "netease", "qq", "kugou"]);

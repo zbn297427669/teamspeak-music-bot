@@ -60,8 +60,8 @@ export interface SongUrlResult {
   /** 解析失败的原因（写日志用，不直接展示给用户）。 */
   error?: string;
   /**
-   * 本次解析来自 B站直播通道时的房间号。起播成功后据此异步同步
-   * 「标题 · UP名」显示名——绝不阻塞播放。
+   * 本次解析来自 B站直播通道时的房间号。起播成功后据此触发台名节流刷新
+   * （距上次拉取 ≥24h 才后台拉一次并持久化台名）——绝不阻塞播放。
    */
   biliLiveRoomId?: string;
 }
@@ -92,7 +92,7 @@ export interface LiveStreamResolution {
   bypassProxy?: boolean;
   /** 未开播（不算失败、不计死台）。 */
   notLive?: boolean;
-  /** B站直播间房间号：起播后触发名称同步。 */
+  /** B站直播间房间号：起播后触发台名节流刷新（24h 间隔）。 */
   biliLiveRoomId?: string;
   /** 失败原因（日志用）。 */
   error?: string;

@@ -2710,7 +2710,7 @@ describe("BotInstance — OpenProtocol & command routing", () => {
 // --- 直播台解析终态与 B站直播接线（本地新增） --------------------------------
 // resolveAndPlay 对直播解析三种结局的分派：notLive（未开播，跳过但不是失败）、
 // noRetry（解析硬失败，带原因跳过）、成功（headers/bypassProxy 送到播放器，
-// B站房间号触发起播后的名称同步）。全部用本文件既有的 .call(ctx) 风格。
+// B站房间号触发起播后的台名节流刷新）。全部用本文件既有的 .call(ctx) 风格。
 describe("resolveAndPlay — live-station terminal states & B站 wiring", () => {
   const resolveAndPlayLive = BotInstance.prototype.resolveAndPlay as (
     this: unknown,
@@ -2775,7 +2775,7 @@ describe("resolveAndPlay — live-station terminal states & B站 wiring", () => 
     );
   });
 
-  it("plays a resolved live stream with headers, direct-connection proxy bypass and name sync", async () => {
+  it("plays a resolved live stream with headers, direct-connection proxy bypass and throttled name refresh", async () => {
     const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
     const song = biliSong();
     const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
@@ -2788,9 +2788,8 @@ describe("resolveAndPlay — live-station terminal states & B站 wiring", () => 
       }),
     });
     ctx.queue.current.mockReturnValue(song);
-    ctx.biliLiveResolver = { fetchRoomInfo: vi.fn(async () => ({ title: "深夜电台", anchorName: "阿婆主" })) };
-    // 假 ctx 按字段拼装，私有方法不在其上——绑定真实原型方法（本文件既有约定）。
-    ctx.syncBiliLiveStationName = (BotInstance.prototype as any).syncBiliLiveStationName;
+    // 台名节流刷新（起播路径只触发出站调用；节流 / 持久化在 BiliStationNameSync 内）。
+    ctx.biliNameSync = { refreshAtPlayback: vi.fn() };
 
     const ok = await resolveAndPlayLive.call(ctx, song);
 
@@ -2804,12 +2803,14 @@ describe("resolveAndPlay — live-station terminal states & B站 wiring", () => 
     });
     // Live stream → duration 0 (endless), live flag true.
     expect(player.play).toHaveBeenCalledWith("https://cdn-bili.live/flv", 0, 0, true);
-    // 起播后名称同步（fire-and-forget）：「标题 · UP名」写回条目。
-    await vi.waitFor(() => expect(song.name).toBe("深夜电台 · 阿婆主"));
-    expect(ctx.emit).toHaveBeenCalledWith("stateChange");
+    // 起播后触发节流刷新（台 id + 房间号）——同步调用，无需等待。
+    expect(ctx.biliNameSync.refreshAtPlayback).toHaveBeenCalledWith(song.id, "27519423");
+    // 起播路径不再改写 now_playing：队列条目显示名跟随台名（持久化在台记录上）。
+    await new Promise((r) => setImmediate(r));
+    expect(song.name).toBe("Song");
   });
 
-  it("name sync keeps the original name when both lookups fail", async () => {
+  it("plays fine when no bilibili name sync is wired (absent option = no refresh)", async () => {
     const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
     const song = biliSong();
     const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
@@ -2822,14 +2823,15 @@ describe("resolveAndPlay — live-station terminal states & B站 wiring", () => 
       }),
     });
     ctx.queue.current.mockReturnValue(song);
-    ctx.biliLiveResolver = { fetchRoomInfo: vi.fn(async () => null) };
-    ctx.syncBiliLiveStationName = (BotInstance.prototype as any).syncBiliLiveStationName;
+    // biliNameSync 缺席（makeResolveCtx 默认不带）——播放必须照常成功。
+    ctx.biliNameSync = undefined;
 
     const ok = await resolveAndPlayLive.call(ctx, song);
 
     expect(ok).toBe(true);
+    expect(player.play).toHaveBeenCalledWith("https://cdn-bili.live/flv", 0, 0, true);
     await new Promise((r) => setImmediate(r));
-    expect(song.name).toBe("Song"); // 保持原台名，绝不阻塞播放
+    expect(song.name).toBe("Song"); // 无节流层也保持原台名
   });
 
   it("non-bilibili tracks clear any previous stream headers before play", async () => {

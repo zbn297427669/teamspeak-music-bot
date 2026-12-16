@@ -16,6 +16,7 @@ import { RadioProvider } from "./music/radio.js";
 import { LocalRadioStore } from "./music/radio-local.js";
 import { StationHealthStore } from "./data/station-health.js";
 import { BiliLiveResolver } from "./music/bilibili-live.js";
+import { BiliStationNameSync, biliNameRefreshIntervalMs } from "./music/bili-name-sync.js";
 import { YouTubeLiveResolver } from "./music/youtube.js";
 import { SpotifyProvider } from "./music/spotify/provider.js";
 import { SpotifyOAuth, createFileOAuthTokenStore } from "./music/spotify/spotify-oauth.js";
@@ -133,11 +134,21 @@ async function main() {
   const stationHealth = new StationHealthStore(STATION_HEALTH_PATH, logger);
   // 【本地新增】B站直播间解析器：主通道纯音频 API + yt-dlp 兜底，强制直连
   // （国内源）。buvid3 持久化在数据目录（.gitignore 已排除 /data/），绝不写
-  // 真实账号信息。同一个实例既给 RadioProvider 解析流地址，也给 BotInstance
-  // 做起播后的「标题 · UP名」名称同步。
+  // 真实账号信息。给 RadioProvider 解析流地址，并作为台名节流的拉取器。
   const biliLiveResolver = new BiliLiveResolver({
     logger,
     buvid3Path: path.join(DATA_DIR, "bilibili-buvid3.txt"),
+  });
+  // 【本地新增】B站直播台名节流（owner 决策）：导入时存名 + 起播 24h 低频刷新，
+  // 不再每次起播实时拉「标题 · UP名」。名称与拉取时间戳持久化在 local-radio.json
+  // 的台记录上（biliNameFetchedAt）；刷新间隔环境变量 BILI_NAME_REFRESH_INTERVAL_S
+  // （秒）可调，默认 86400。同一个实例既给导入接口（存名），也透传给每个
+  // BotInstance（起播节流刷新）。
+  const biliNameSync = new BiliStationNameSync({
+    logger,
+    fetcher: biliLiveResolver,
+    store: radioLocalStore,
+    intervalMs: biliNameRefreshIntervalMs(),
   });
   // 【本地新增】YouTube 直播解析器：yt-dlp 单通道，必须走代理（境内直连不可达）。
   // 解析子进程用 config.radioProxy（yt-dlp 原生认 HTTP(S)_PROXY），拉流复用电台台
@@ -199,7 +210,7 @@ async function main() {
     spotifyOAuth,
     jellyfinProvider,
     radioProvider,
-    biliLiveResolver,
+    biliNameSync,
     stationHealth
   );
   await botManager.loadSavedBots();
@@ -217,6 +228,7 @@ async function main() {
     jellyfinProvider,
     radioProvider,
     radioLocalStore,
+    biliNameSync,
     stationHealth,
     database: db,
     avatarStore,

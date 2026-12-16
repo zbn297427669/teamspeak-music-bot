@@ -263,6 +263,90 @@ describe("LocalRadioStore", () => {
     });
   });
 
+  it("【本地】setBiliName updates the display name and fetch timestamp, persisted to disk", () => {
+    withStore((store, path) => {
+      store.import([
+        { name: "B站直播间 27519423", url: "https://live.bilibili.com/27519423", group: "B站直播", note: "" },
+      ]);
+      const id = store.list()[0].stationuuid;
+
+      expect(store.setBiliName(id, "深夜电台 · 阿婆主", 1_765_000_000_000)).toBe(true);
+      const [s] = store.list();
+      expect(s.name).toBe("深夜电台 · 阿婆主");
+      expect(s.biliNameFetchedAt).toBe(1_765_000_000_000);
+
+      // 落盘终态：时间戳是 JSON 数字（跨平台稳定），其余字段原样保留。
+      const onDisk = JSON.parse(readFileSync(path, "utf8"));
+      expect(onDisk.stations[0].name).toBe("深夜电台 · 阿婆主");
+      expect(onDisk.stations[0].biliNameFetchedAt).toBe(1_765_000_000_000);
+      expect(onDisk.stations[0].url).toBe("https://live.bilibili.com/27519423");
+    });
+  });
+
+  it("【本地】setBiliName returns false for a missing station and writes nothing", () => {
+    withStore((store, path) => {
+      store.import([{ name: "台", url: "http://e.example/s", group: "A", note: "" }]);
+      expect(store.setBiliName("missing", "x", 1)).toBe(false);
+      expect(store.list()[0].name).toBe("台");
+      expect(store.list()[0].biliNameFetchedAt).toBeUndefined();
+      // 失败调用不得留下 .tmp 之外的半成品：文件仍是导入时的那份。
+      expect(JSON.parse(readFileSync(path, "utf8")).stations).toHaveLength(1);
+    });
+  });
+
+  it("【本地】legacy records without biliNameFetchedAt read back as undefined (never fetched)", () => {
+    withStore((store, path) => {
+      // 模拟旧版本 / 手改的文件：台记录没有 biliNameFetchedAt 字段。
+      writeFileSync(
+        path,
+        JSON.stringify({
+          version: 1,
+          stations: [
+            {
+              stationuuid: "old-1",
+              name: "旧台",
+              url: "http://e.example/s",
+              url_resolved: "",
+              homepage: "",
+              favicon: "",
+              tags: "",
+              country: "",
+              countrycode: "",
+              state: "",
+              language: "",
+              codec: "",
+              bitrate: 0,
+              votes: 0,
+              group: "本地导入",
+              local: true,
+              imported: true,
+            },
+          ],
+        }),
+      );
+      // 旧记录兼容：字段缺省 = 从未拉过（节流层据此在下次起播补拉）。
+      expect(store.find("old-1")?.biliNameFetchedAt).toBeUndefined();
+      expect(store.setBiliName("old-1", "新台名 · UP", 42)).toBe(true);
+      expect(store.find("old-1")).toMatchObject({ name: "新台名 · UP", biliNameFetchedAt: 42 });
+    });
+  });
+
+  it("【本地】a re-import overwrites the name but keeps biliNameFetchedAt", () => {
+    withStore((store) => {
+      const row = { name: "B站直播间 27519423", url: "https://live.bilibili.com/27519423", group: "B站直播", note: "" };
+      store.import([row]);
+      const id = store.list()[0].stationuuid;
+      store.setBiliName(id, "深夜电台 · 阿婆主", 123);
+
+      // 既有合并语义：name/group 跟随文件；时间戳字段保留——导入存名会重新拉取
+      // 并覆盖名字 + 时间戳（music/bili-name-sync.ts），两者不冲突。
+      store.import([row]);
+      const [s] = store.list();
+      expect(s.name).toBe("B站直播间 27519423");
+      expect(s.biliNameFetchedAt).toBe(123);
+    });
+  });
+
   it("removes by id and clears", () => {
     withStore((store) => {
       store.import(parseM3u(PLAYLIST).stations);

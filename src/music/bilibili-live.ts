@@ -28,8 +28,11 @@
  * `Streamer is not live`。两通道一致才判 not_live——**不算失败、不计死台标记**
  * （房间随时会复活）。
  *
- * 起播名称同步：起播成功后拉直播间当前标题 + UP主名，显示名「标题 · UP名」；
- * 任何失败只记日志，退化用另一半 / 原台名，绝不阻塞播放。
+ * 台名同步（fetchRoomInfo 是拉取原语，节流编排在 music/bili-name-sync.ts）：
+ * 导入成功后存名一次 + 起播时距上次成功拉取 ≥ 24h（环境变量
+ * BILI_NAME_REFRESH_INTERVAL_S 可调）才后台刷新一次，显示名「标题 · UP名」
+ * 持久化进台记录（local-radio.json），不再每次起播实时拉、不再写 now_playing；
+ * 任何失败只记日志，退化用另一半 / 原台名，绝不阻塞播放 / 导入。
  *
  * 所有 HTTP 都强制直连（B站国内源）：主通道用注入的 fetch（默认 globalThis.fetch，
  * 不走代理）；兜底通道 yt-dlp 子进程剔除代理环境变量。模块导入永不失败——yt-dlp
@@ -56,14 +59,14 @@ export const YTDLP_TIMEOUT_MS = 30_000;
 /** 主通道（裸 API）单次请求超时（毫秒）。实测 <1s，留 8 倍余量；超时即落兜底通道。 */
 export const API_TIMEOUT_MS = 8_000;
 
-/** 起播名称同步（标题 + UP主名）单接口超时（毫秒）。失败只记日志退化原台名。 */
+/** 台名拉取（标题 + UP主名）单接口超时（毫秒）。失败只记日志退化原台名。 */
 export const NAME_TIMEOUT_MS = 5_000;
 
 /** acc/info 限流 code（-799「请求过于频繁」）：间歇性出现，短暂等待后重试一次。 */
 const ACC_RATE_LIMIT_CODE = -799;
 const ACC_RATE_LIMIT_RETRY_DELAY_MS = 2_000;
 
-// ---- 起播名称同步接口（均无风控、无需登录 cookie） ----
+// ---- 台名拉取接口（均无风控、无需登录 cookie） ----
 const ROOM_INFO_API_URL = "https://api.live.bilibili.com/room/v1/Room/get_info";
 const USER_ACC_INFO_API_URL = "https://api.bilibili.com/x/space/acc/info";
 
@@ -595,10 +598,13 @@ export class BiliLiveResolver implements LiveStationResolver {
     return ytdlp;
   }
 
-  // ---- 起播名称同步 ----
+  // ---- 台名拉取 ----
 
   /**
    * 拉直播间当前标题 + UP主名 → `{ title, anchorName }`。永不 throw。
+   *
+   * 名称拉取原语：调用方是台名节流层（music/bili-name-sync.ts）——导入成功后
+   * 存名一次 + 起播时 ≥24h 才后台刷新，本方法自身不做任何节流。
    *
    * 两级接口（均无风控、无需登录 cookie，强制直连）：
    *  1. `Room/get_info?room_id=` → `data.title` + `data.uid`；

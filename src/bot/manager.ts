@@ -83,8 +83,8 @@ export class BotManager extends EventEmitter {
   private spotifyProvider: MusicProvider;
   private jellyfinProvider: MusicProvider;
   private radioProvider: MusicProvider;
-  /** 【本地新增】B站直播解析器（名称同步）；透传给每个 BotInstance。 */
-  private biliLiveResolver: BotInstanceOptions["biliLiveResolver"] | undefined;
+  /** 【本地新增】B站直播台名节流刷新（导入存名 + 起播 24h 低频刷新）；透传给每个 BotInstance。 */
+  private biliNameSync: BotInstanceOptions["biliNameSync"] | undefined;
   /** 【本地新增】死台健康层（失败计数/判死/复活/队列跳过）；透传给每个 BotInstance。 */
   private stationHealth: BotInstanceOptions["stationHealth"] | undefined;
   private spotifyDataDir: string;
@@ -113,8 +113,8 @@ export class BotManager extends EventEmitter {
     spotifyOAuth?: SpotifyOAuth,
     jellyfinProvider?: MusicProvider,
     radioProvider?: MusicProvider,
-    /** 【本地新增】B站直播解析器（名称同步用）；透传给每个 BotInstance。 */
-    biliLiveResolver?: BotInstanceOptions["biliLiveResolver"],
+    /** 【本地新增】B站直播台名节流刷新；透传给每个 BotInstance。 */
+    biliNameSync?: BotInstanceOptions["biliNameSync"],
     /** 【本地新增】死台健康层；透传给每个 BotInstance。 */
     stationHealth?: BotInstanceOptions["stationHealth"],
   ) {
@@ -128,7 +128,7 @@ export class BotManager extends EventEmitter {
     this.spotifyProvider = spotifyProvider ?? neteaseProvider;
     this.jellyfinProvider = jellyfinProvider ?? neteaseProvider;
     this.radioProvider = radioProvider ?? neteaseProvider;
-    this.biliLiveResolver = biliLiveResolver;
+    this.biliNameSync = biliNameSync;
     this.stationHealth = stationHealth;
     this.spotifyDataDir = spotifyDataDir ?? path.join(process.cwd(), "data", "spotify");
     this.spotifyOAuth = spotifyOAuth;
@@ -180,7 +180,7 @@ export class BotManager extends EventEmitter {
       managedVoiceClients: this.managedVoiceClients,
       spotifyDataDir: this.spotifyDataDir,
       spotifyOAuth: this.spotifyOAuth,
-      biliLiveResolver: this.biliLiveResolver,
+      biliNameSync: this.biliNameSync,
       stationHealth: this.stationHealth,
     });
 
@@ -328,7 +328,7 @@ export class BotManager extends EventEmitter {
         managedVoiceClients: this.managedVoiceClients,
         spotifyDataDir: this.spotifyDataDir,
         spotifyOAuth: this.spotifyOAuth,
-        biliLiveResolver: this.biliLiveResolver,
+        biliNameSync: this.biliNameSync,
         stationHealth: this.stationHealth,
       });
       this.bots.set(id, bot);
@@ -390,7 +390,7 @@ export class BotManager extends EventEmitter {
         managedVoiceClients: this.managedVoiceClients,
         spotifyDataDir: this.spotifyDataDir,
         spotifyOAuth: this.spotifyOAuth,
-        biliLiveResolver: this.biliLiveResolver,
+        biliNameSync: this.biliNameSync,
         stationHealth: this.stationHealth,
       });
 

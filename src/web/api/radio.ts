@@ -19,6 +19,7 @@ import {
 } from "../../music/radio.js";
 import {
   DEFAULT_GROUP,
+  localStationId,
   parseM3u,
   type LocalRadioStore,
   type ParsedStation,
@@ -28,6 +29,7 @@ import {
   bilibiliRoomId,
   bilibiliStationUrl,
 } from "../../music/bilibili-live.js";
+import type { BiliNameImportSync } from "../../music/bili-name-sync.js";
 import { YOUTUBE_LIVE_GROUP, isYouTubeLiveUrl } from "../../music/youtube.js";
 import type { StationHealthStore } from "../../data/station-health.js";
 import { fetchStreamMetadata } from "../../music/radio-metadata.js";
@@ -49,6 +51,10 @@ export interface RadioRouterOptions {
   /** 【本地新增】死台健康层（data/station-health.json）：驱动 /dead 标记列表与
    *  手动解除。缺席 = 死台接口返回空列表（行为与引入前一致）。 */
   stationHealth?: StationHealthStore;
+  /** 【本地新增】B站直播台名节流：导入成功后拉一次「标题 · UP名」并持久化进
+   *  台记录（music/bili-name-sync.ts，含拉取时间戳）。缺席 = 导入不拉名
+   *  （台名保持导入归一化的默认值 / M3U 名，行为与引入前一致）。 */
+  biliNameSync?: BiliNameImportSync;
   /** `fetch` injection for the reachability probe (tests never touch a network). */
   fetchImpl?: typeof fetch;
 }
@@ -229,6 +235,7 @@ export function createRadioRouter(
   const radio = provider instanceof RadioProvider ? provider : null;
   const localStore = options.localStore ?? null;
   const stationHealth = options.stationHealth ?? null;
+  const biliNameSync = options.biliNameSync ?? null;
   const cache = new Map<string, CacheEntry>();
   const statusCache = new Map<string, { at: number; value: StationStatusResponse }>();
   // 【本地】在线探测打的是电台自己的流地址，跟音频走同一个代理才判得准；
@@ -389,8 +396,11 @@ export function createRadioRouter(
    *  box does while a pasted playlist is still in the textarea.
    *
    *  `dryRun: true` parses and reports without writing, so the UI can preview
-   *  what an import will do (and what it will skip) before committing. */
-  router.post("/local/import", requireStationAdmin, (req, res) => {
+   *  what an import will do (and what it will skip) before committing.
+   *
+   *  【本地新增】导入成功后的 B站直播间会存名一次（见路由内注释）：响应前
+   *  await 存名，前端导入完立刻重拉列表就能看到真台名。 */
+  router.post("/local/import", requireStationAdmin, async (req, res) => {
     if (!requireRadio(res)) return;
     if (!localStore) {
       unavailable(res);
@@ -499,6 +509,25 @@ export function createRadioRouter(
       const result = localStore.import(withCover);
       cache.clear(); // now-playing entries may belong to a re-imported URL
       logger.info({ ...result, group }, "Imported local radio stations");
+      // 【本地新增】B站直播台名「导入时存名」：导入成功后每个直播间拉一次
+      // 「标题 · UP名」并持久化进台记录（含名称拉取时间戳，起播路径据此做
+      // 24h 节流刷新）。并行有并发上限；单房间失败只记日志、不设时间戳
+      // （下次起播补拉）。存名永不 throw——导入已成功，不能因它变成失败。
+      if (biliNameSync) {
+        const biliEntries = withCover.flatMap((s) => {
+          const rid = bilibiliRoomId(s.url);
+          return rid
+            ? [{ stationuuid: localStationId(s.url), roomId: rid, fallbackName: s.name }]
+            : [];
+        });
+        if (biliEntries.length > 0) {
+          try {
+            await biliNameSync.saveNamesAtImport(biliEntries);
+          } catch (err) {
+            logger.warn({ err }, "B站直播台名存名失败 — 保持默认台名");
+          }
+        }
+      }
       res.json({
         ...result,
         imported: withCover.length,

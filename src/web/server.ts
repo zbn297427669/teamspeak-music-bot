@@ -16,6 +16,7 @@ import { createMusicRouter } from "./api/music.js";
 import { createRadioRouter } from "./api/radio.js";
 import type { LocalRadioStore } from "../music/radio-local.js";
 import type { StationHealthStore } from "../data/station-health.js";
+import type { BiliNameImportSync } from "../music/bili-name-sync.js";
 import { createPlayerRouter } from "./api/player.js";
 import { createAuthRouter } from "./api/auth.js";
 import { createSessionRouter } from "./api/session.js";
@@ -71,6 +72,10 @@ export interface WebServerOptions {
   /** 【本地新增】死台健康层（data/station-health.json）：驱动 /api/radio/dead
    *  标记列表与手动解除。Optional：缺席 = 死台接口返回空列表。 */
   stationHealth?: StationHealthStore;
+  /** 【本地新增】B站直播台名节流：导入成功后拉一次「标题 · UP名」并持久化进
+   *  台记录（含拉取时间戳）。Optional：缺席 = 导入不拉名（台名保持导入值，
+   *  起播路径的 24h 节流刷新不受影响）。 */
+  biliNameSync?: BiliNameImportSync;
   database: BotDatabase;
   config: BotConfig;
   configPath: string;
@@ -203,6 +208,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
     createRadioRouter(options.radioProvider, logger, options.config, {
       localStore: options.radioLocalStore,
       stationHealth: options.stationHealth,
+      biliNameSync: options.biliNameSync,
     }),
   );
   app.use("/api/player", createPlayerRouter(
