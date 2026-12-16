@@ -12,10 +12,13 @@
  *     另一半，都失败保持导入行名（默认台名）且**不设时间戳**——下次起播补拉。
  *  2. **低频刷新**（起播路径调用 `refreshAtPlayback`）：距上次成功拉取 ≥ 间隔
  *     （默认 24h，环境变量 `BILI_NAME_REFRESH_INTERVAL_S` 可调，单位秒）才发起
- *     一次**后台**刷新——只更新持久化台名 + 时间戳，**不再写 now_playing**
- *     （队列条目显示名跟随台名：台名持久化后，列表 / 下次起播自然带上新名）。
- *     未满间隔直接跳过，零接口调用。刷新失败不更新成功时间戳（下次起播再试），
- *     只记日志。
+ *     一次**后台**刷新——更新持久化台名 + 时间戳。owner 决策（2026-12 二次）：
+ *     本次刷新**实际拉取成功**时，返回的 Promise 以新显示名「标题 · UP名」
+ *     resolve，起播路径（BotInstance）据此把**当前正在播放条目**的显示名同步
+ *     过去并广播 stateChange（身份校验：已切歌则不动；其余队列条目保持入队时
+ *     名字）。本模块不碰队列——只管节流、拉取、持久化与结果通知。未满间隔
+ *     直接跳过，零接口调用（resolve null）。刷新失败不更新成功时间戳（下次
+ *     起播再试），只记日志（resolve null）。Promise 永不 reject。
  *  3. **向后兼容**：无 biliNameFetchedAt 字段的旧台记录视为「从未拉过」，下次
  *     起播补拉；时间戳是 epoch 毫秒数字，JSON 跨平台稳定（部署含 Windows）。
  *
@@ -128,49 +131,56 @@ export class BiliStationNameSync {
 
   /**
    * 起播成功后调用：距上次成功拉取 ≥ 间隔才在后台刷新一次台名 + 时间戳。
+   * 同步返回、永不 throw、绝不阻塞播放。
    *
-   * 同步返回、fire-and-forget、永不 throw、绝不阻塞播放；**不改写 now_playing**
-   * （队列条目显示名跟随台名，台名只持久化进台记录）。未满间隔 / 台记录缺失 /
-   * 已有在飞刷新 → 零接口调用直接返回。拉取失败（含返回 null）不更新成功时间
-   * 戳，只记日志——下次起播再试。
+   * 返回 Promise<string | null>（**永不 reject**）：
+   *  - resolve 新显示名「标题 · UP名」——本次刷新实际拉取成功并持久化
+   *    （setBiliName 为 true）；起播路径据此同步正在播放条目的显示名。
+   *  - resolve null——被跳过（未满间隔 / 台记录缺失 / 在飞去重 / 空 id）、
+   *    拉取失败（含返回 null）、名称为空、落盘时台已不存在：台名 / 时间戳 /
+   *    正在播放三不动，只记日志（失败不设成功时间戳，下次起播再试）。
    */
-  refreshAtPlayback(stationuuid: string, roomId: string): void {
+  refreshAtPlayback(stationuuid: string, roomId: string): Promise<string | null> {
     try {
-      if (!stationuuid || !roomId) return;
+      if (!stationuuid || !roomId) return Promise.resolve(null);
       const rec = this.store.find(stationuuid);
       // 无台记录（已删除等）：没有可节流 / 可持久化的对象，跳过。
-      if (!rec) return;
-      if (this.isFresh(rec)) return;
-      if (this.inFlight.has(stationuuid)) return;
+      if (!rec) return Promise.resolve(null);
+      if (this.isFresh(rec)) return Promise.resolve(null);
+      if (this.inFlight.has(stationuuid)) return Promise.resolve(null);
       this.inFlight.add(stationuuid);
-      void this.doRefresh(stationuuid, roomId).finally(() => {
+      // doRefresh 内部兜住一切异常，Promise 只会 resolve（display 或 null）。
+      return this.doRefresh(stationuuid, roomId).finally(() => {
         this.inFlight.delete(stationuuid);
       });
     } catch (err) {
       this.logger.warn({ err, stationuuid, roomId }, "B站台名节流刷新触发失败 — 忽略");
+      return Promise.resolve(null);
     }
   }
 
-  private async doRefresh(stationuuid: string, roomId: string): Promise<void> {
+  private async doRefresh(stationuuid: string, roomId: string): Promise<string | null> {
     try {
       const info = await this.fetcher.fetchRoomInfo(roomId);
       if (!info) {
         // 两级接口都没拿到任何名称：保持原台名，不设时间戳（下次起播再试）。
         this.logger.info({ stationuuid, roomId }, "B站台名刷新未取到名称 — 保持原台名");
-        return;
+        return null;
       }
       const rec = this.store.find(stationuuid);
       const display = biliDisplayName(info, rec?.name ?? "");
-      if (!display) return;
+      if (!display) return null;
       const ok = this.store.setBiliName(stationuuid, display, this.now());
       if (ok) {
         this.logger.info({ stationuuid, roomId, display }, "B站台名后台刷新已持久化");
-      } else {
-        this.logger.debug({ stationuuid }, "B站台名刷新落盘时台已不存在 — 忽略");
+        return display;
       }
+      this.logger.debug({ stationuuid }, "B站台名刷新落盘时台已不存在 — 忽略");
+      return null;
     } catch (err) {
       // 失败不更新成功时间戳：下次起播再试。
       this.logger.warn({ err, stationuuid, roomId }, "B站台名后台刷新失败 — 保持原台名");
+      return null;
     }
   }
 

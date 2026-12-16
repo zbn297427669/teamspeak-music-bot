@@ -31,7 +31,8 @@
  * 台名同步（fetchRoomInfo 是拉取原语，节流编排在 music/bili-name-sync.ts）：
  * 导入成功后存名一次 + 起播时距上次成功拉取 ≥ 24h（环境变量
  * BILI_NAME_REFRESH_INTERVAL_S 可调）才后台刷新一次，显示名「标题 · UP名」
- * 持久化进台记录（local-radio.json），不再每次起播实时拉、不再写 now_playing；
+ * 持久化进台记录（local-radio.json），不再每次起播实时拉；刷新实际拉取成功时，
+ * 起播路径会把正在播放条目的显示名也同步过去并广播（已切歌则不动）；
  * 任何失败只记日志，退化用另一半 / 原台名，绝不阻塞播放 / 导入。
  *
  * 所有 HTTP 都强制直连（B站国内源）：主通道用注入的 fetch（默认 globalThis.fetch，

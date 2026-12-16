@@ -14,6 +14,7 @@ import type { BotDatabase } from "../data/database.js";
 import type { AvatarStore } from "../data/avatars.js";
 import type { BotConfig } from "../data/config.js";
 import { ManagedVoiceClientRegistry } from "./managed-voice-clients.js";
+import { BiliStationNameSync } from "../music/bili-name-sync.js";
 
 // Constructing a real BotInstance is heavy (spawns a TS3Client, AudioPlayer,
 // reads avatars, etc.), and runExclusive only touches a single private field
@@ -2805,7 +2806,8 @@ describe("resolveAndPlay — live-station terminal states & B站 wiring", () => 
     expect(player.play).toHaveBeenCalledWith("https://cdn-bili.live/flv", 0, 0, true);
     // 起播后触发节流刷新（台 id + 房间号）——同步调用，无需等待。
     expect(ctx.biliNameSync.refreshAtPlayback).toHaveBeenCalledWith(song.id, "27519423");
-    // 起播路径不再改写 now_playing：队列条目显示名跟随台名（持久化在台记录上）。
+    // 假件不返回 Promise（vi.fn() 默认 undefined）→ 没有可同步的显示名：
+    // 正在播放保持入队时名字（真实刷新成功路径见下方专门用例）。
     await new Promise((r) => setImmediate(r));
     expect(song.name).toBe("Song");
   });
@@ -2845,6 +2847,168 @@ describe("resolveAndPlay — live-station terminal states & B站 wiring", () => 
     // 上一首直播的头必须清掉，否则残留到这首国内歌上。
     expect(player.setStreamHeaders).toHaveBeenCalledWith(null);
     expect(player.play).toHaveBeenCalledWith("http://cdn/x.mp3", 0, 200, false);
+  });
+
+  // --- 节流刷新成功 → 正在播放显示名同步（owner 决策 2026-12 二次） ---------
+  // 起播触发的是 fire-and-forget 的 Promise 通知：resolve 出新显示名才动
+  // 正在播放，且必须做身份校验（已切歌不动）+ stateChange 广播。假件用可控
+  // gate 精确决定「刷新成功落定」的时刻。
+
+  function makeBiliRefreshCtx(song: any) {
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({
+      getSongUrl: async () => ({
+        url: "https://cdn-bili.live/flv",
+        bypassProxy: true,
+        biliLiveRoomId: "27519423",
+      }),
+    });
+    ctx.queue.current.mockReturnValue(song);
+    let resolveRefresh!: (display: string | null) => void;
+    const gate = new Promise<string | null>((r) => {
+      resolveRefresh = r;
+    });
+    ctx.biliNameSync = { refreshAtPlayback: vi.fn(() => gate) };
+    return { player, ctx, resolveRefresh };
+  }
+  const settle = () => new Promise((r) => setImmediate(r));
+
+  it("syncs the now-playing display name and broadcasts when the refresh succeeds", async () => {
+    const song = { ...biliSong(), name: "B站直播间 27519423" };
+    const { ctx, resolveRefresh } = makeBiliRefreshCtx(song);
+
+    const ok = await resolveAndPlayLive.call(ctx, song);
+    expect(ok).toBe(true);
+    // 刷新尚未落定：正在播放保持入队时名字。
+    expect(song.name).toBe("B站直播间 27519423");
+    const emitsBefore = ctx.emit.mock.calls.length;
+
+    resolveRefresh("深夜电台 · 阿婆主");
+    await settle();
+
+    // 拉取成功：正在播放显示名同步为「标题 · UP名」，并经 stateChange 广播。
+    expect(song.name).toBe("深夜电台 · 阿婆主");
+    expect(ctx.emit.mock.calls.length).toBe(emitsBefore + 1);
+    expect(ctx.emit.mock.calls[emitsBefore]).toEqual(["stateChange"]);
+  });
+
+  it("does not touch the now-playing name when the queue moved to another track", async () => {
+    const song = { ...biliSong(), name: "B站直播间 27519423" };
+    const { ctx, resolveRefresh } = makeBiliRefreshCtx(song);
+
+    await resolveAndPlayLive.call(ctx, song);
+    // 刷新在飞期间切歌：队列 current 已是另一条目。
+    const other = { ...biliSong(), id: "other-id", name: "别的歌" };
+    ctx.queue.current.mockReturnValue(other);
+    const emitsBefore = ctx.emit.mock.calls.length;
+
+    resolveRefresh("深夜电台 · 阿婆主");
+    await settle();
+
+    // 身份校验不过：新旧条目都不动，也不多广播。
+    expect(song.name).toBe("B站直播间 27519423");
+    expect(other.name).toBe("别的歌");
+    expect(ctx.emit.mock.calls.length).toBe(emitsBefore);
+  });
+
+  it("leaves the now-playing name untouched when the refresh resolves null", async () => {
+    const song = { ...biliSong(), name: "B站直播间 27519423" };
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({
+      getSongUrl: async () => ({
+        url: "https://cdn-bili.live/flv",
+        bypassProxy: true,
+        biliLiveRoomId: "27519423",
+      }),
+    });
+    ctx.queue.current.mockReturnValue(song);
+    // 未到期 / 拉取失败：节流层 resolve null。
+    ctx.biliNameSync = { refreshAtPlayback: vi.fn(async () => null) };
+
+    const ok = await resolveAndPlayLive.call(ctx, song);
+    expect(ok).toBe(true);
+    await settle();
+
+    expect(song.name).toBe("B站直播间 27519423");
+  });
+
+  it("survives a misbehaving name sync whose promise rejects", async () => {
+    const song = { ...biliSong() };
+    const { ctx } = makeBiliRefreshCtx(song);
+    // 坏假件：Promise reject（真实节流层契约是永不 reject，这里只验兜底）。
+    ctx.biliNameSync = { refreshAtPlayback: vi.fn(() => Promise.reject(new Error("boom"))) };
+
+    const ok = await resolveAndPlayLive.call(ctx, song);
+
+    // 播放链路完全不受影响，异常只记日志。
+    expect(ok).toBe(true);
+    await settle();
+    expect(song.name).toBe("Song");
+    expect(ctx.logger.warn).toHaveBeenCalled();
+  });
+
+  it("skips the broadcast when the refreshed name equals the current one", async () => {
+    const song = { ...biliSong(), name: "深夜电台 · 阿婆主" };
+    const { ctx, resolveRefresh } = makeBiliRefreshCtx(song);
+
+    await resolveAndPlayLive.call(ctx, song);
+    const emitsBefore = ctx.emit.mock.calls.length;
+
+    resolveRefresh("深夜电台 · 阿婆主"); // 与现名相同
+    await settle();
+
+    expect(song.name).toBe("深夜电台 · 阿婆主");
+    expect(ctx.emit.mock.calls.length).toBe(emitsBefore); // 无变化：不广播
+  });
+
+  it("end-to-end with the real name-sync: stale station → 台名 and now-playing both update", async () => {
+    // 真实节流层（内存 store / 假 fetcher / 冻结时钟）接进真实 resolveAndPlay：
+    // 台名到期 → 起播后台拉「标题 · UP名」→ setBiliName 持久化台名 + 时间戳，
+    // 正在播放显示名同步 + stateChange 广播（owner 决策 2026-12 二次的全链路）。
+    const song = { ...biliSong(), name: "B站直播间 27519423" };
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({
+      getSongUrl: async () => ({
+        url: "https://cdn-bili.live/flv",
+        bypassProxy: true,
+        biliLiveRoomId: "27519423",
+      }),
+    });
+    ctx.queue.current.mockReturnValue(song);
+
+    const T0 = 1_765_000_000_000;
+    const dayMs = 24 * 3600 * 1000;
+    const rows = new Map<string, { name: string; biliNameFetchedAt?: number }>([
+      [song.id, { name: "B站直播间 27519423", biliNameFetchedAt: T0 - dayMs - 1000 }], // 到期
+    ]);
+    ctx.biliNameSync = new BiliStationNameSync({
+      logger: ctx.logger,
+      fetcher: { fetchRoomInfo: async () => ({ title: "深夜电台", anchorName: "阿婆主" }) },
+      store: {
+        find: (id: string) => rows.get(id) ?? null,
+        setBiliName: (id: string, name: string, at: number) => {
+          const rec = rows.get(id);
+          if (!rec) return false;
+          rows.set(id, { ...rec, name, biliNameFetchedAt: at });
+          return true;
+        },
+      },
+      intervalMs: dayMs,
+      now: () => T0,
+    });
+
+    const ok = await resolveAndPlayLive.call(ctx, song);
+    expect(ok).toBe(true);
+    await settle();
+
+    // 台名 + 时间戳持久化。
+    expect(rows.get(song.id)).toEqual({ name: "深夜电台 · 阿婆主", biliNameFetchedAt: T0 });
+    // 正在播放显示名同步，且比「起播广播」多一次 stateChange（改名广播）。
+    expect(song.name).toBe("深夜电台 · 阿婆主");
+    expect(ctx.emit.mock.calls.filter((c: unknown[]) => c[0] === "stateChange")).toHaveLength(2);
   });
 });
 

@@ -212,12 +212,15 @@ export interface BotInstanceOptions {
   /**
    * 【本地新增】B站直播台名节流刷新（结构化子集：只取 refreshAtPlayback）。
    * 起播成功后调用：距该台名称上次成功拉取 ≥ 刷新间隔（默认 24h）才在后台
-   * 刷新一次持久化台名 + 时间戳，未满间隔零接口调用；不再改写 now_playing
-   * （队列条目显示名跟随台名）。真实 BiliStationNameSync 直接可用；缺席 =
-   * 不做名称刷新。方法契约：同步返回、永不 throw、绝不阻塞播放。
+   * 刷新一次持久化台名 + 时间戳，未满间隔零接口调用（resolve null）。本次
+   * 刷新实际拉取成功时 Promise 以新显示名「标题 · UP名」resolve，起播路径
+   * 据此把**当前正在播放条目**的显示名同步过去并广播 stateChange（身份校验：
+   * 已切歌则不动；其余队列条目保持入队时名字）。真实 BiliStationNameSync 直接
+   * 可用；缺席 = 不做名称刷新。方法契约：同步返回、Promise 永不 reject、永不
+   * throw、绝不阻塞播放。
    */
   biliNameSync?: {
-    refreshAtPlayback(stationuuid: string, roomId: string): void;
+    refreshAtPlayback(stationuuid: string, roomId: string): Promise<string | null>;
   };
   /**
    * 【本地新增】死台健康层：失败计数（解析失败/超时、秒断）、判死阈值
@@ -1799,9 +1802,33 @@ export class BotInstance extends EventEmitter {
       song.url = result.url;
       this.currentStream = { song, url: result.url, quality: selectedQuality, isTrial: result.trialDuration !== undefined };
       // B站直播：起播成功后触发送台名节流刷新（距上次拉取 ≥ 24h 才在后台拉一次，
-      // 只更新持久化台名 + 时间戳，不再写 now_playing）。契约：同步返回、永不
-      // throw、绝不阻塞播放；缺席 biliNameSync = 不刷新。
-      if (result.biliLiveRoomId) this.biliNameSync?.refreshAtPlayback(song.id, result.biliLiveRoomId);
+      // 更新持久化台名 + 时间戳）。本次刷新实际拉取成功（Promise resolve 出新显示
+      // 名「标题 · UP名」）时，把**当前正在播放条目**的显示名同步过去并经
+      // stateChange 广播（Web 前端立刻可见）——身份校验：已切歌则不动，其余队列
+      // 条目保持入队时名字。契约：同步返回、永不 throw、绝不阻塞播放；缺席
+      // biliNameSync / 返回非 Promise（测试假件）= 不刷新 / 不同步。
+      if (result.biliLiveRoomId) {
+        const refreshed = this.biliNameSync?.refreshAtPlayback(song.id, result.biliLiveRoomId);
+        if (refreshed && typeof refreshed.then === "function") {
+          refreshed
+            .then((display) => {
+              if (!display) return; // 跳过 / 拉取失败：台名、时间戳、正在播放三不动。
+              try {
+                // 身份校验：刷新落定时队列可能已切歌——只动起播时那条，旧条目不碰。
+                if (this.queue.current() !== song) return;
+                if (song.name === display) return; // 名字未变：无需广播。
+                song.name = display;
+                this.emit("stateChange");
+              } catch (err) {
+                this.logger.warn({ err, songId: song.id }, "B站正在播放显示名同步失败 — 忽略");
+              }
+            })
+            .catch((err) => {
+              // 契约保证 Promise 永不 reject；此处兜底坏假件 / 意外，绝不影响播放。
+              this.logger.warn({ err, songId: song.id }, "B站台名刷新通知异常 — 忽略");
+            });
+        }
+      }
     } catch (err) {
       if (isCancelled()) return false;
       this.logger.error({ err, songId: song.id }, "Failed to resolve URL");

@@ -281,6 +281,116 @@ describe("BiliStationNameSync.refreshAtPlayback — 起播 24h 节流", () => {
   });
 });
 
+// owner 决策（2026-12 二次）：节流刷新**实际拉取成功**时，起播路径要把正在播放
+// 条目的显示名同步为「标题 · UP名」。刷新层用 Promise 把成功结果（新显示名）
+// 通知给调用方——本组用例锁住通知契约：成功给名、跳过/失败给 null、永不 reject。
+describe("BiliStationNameSync.refreshAtPlayback — 正在播放通知契约（Promise）", () => {
+  it("resolves with 「标题 · UP名」 when the throttled refresh succeeds", async () => {
+    const store = makeStore({
+      [STATION.stationuuid]: { name: "旧台名", biliNameFetchedAt: T0 - DAY_MS - 1000 },
+    });
+    const fetcher = makeFetcher({ title: "深夜电台", anchorName: "阿婆主" });
+    const sync = makeSync(store, fetcher);
+
+    // 台名 + 时间戳照常持久化，且把新显示名交给调用方去同步正在播放。
+    await expect(sync.refreshAtPlayback(STATION.stationuuid, STATION.roomId)).resolves.toBe(
+      "深夜电台 · 阿婆主",
+    );
+    expect(store.setBiliName).toHaveBeenCalledWith(STATION.stationuuid, "深夜电台 · 阿婆主", T0);
+    expect(store.rows.get(STATION.stationuuid)).toEqual({
+      name: "深夜电台 · 阿婆主",
+      biliNameFetchedAt: T0,
+    });
+  });
+
+  it("resolves null with zero API calls when the last fetch is within the interval", async () => {
+    const store = makeStore({
+      [STATION.stationuuid]: { name: "深夜电台 · 阿婆主", biliNameFetchedAt: T0 - 60_000 },
+    });
+    const fetcher = makeFetcher({ title: "新标题", anchorName: "新UP" });
+    const sync = makeSync(store, fetcher);
+
+    // 未到期：零接口调用、不持久化，正在播放也没有可同步的新名。
+    await expect(sync.refreshAtPlayback(STATION.stationuuid, STATION.roomId)).resolves.toBeNull();
+    expect(fetcher.fetchRoomInfo).not.toHaveBeenCalled();
+    expect(store.setBiliName).not.toHaveBeenCalled();
+  });
+
+  it("resolves null when the fetch returns null — 台名/时间戳/正在播放三不动", async () => {
+    const stale = T0 - DAY_MS - 1000;
+    const store = makeStore({ [STATION.stationuuid]: { name: "旧台名", biliNameFetchedAt: stale } });
+    const fetcher = makeFetcher(null);
+    const sync = makeSync(store, fetcher);
+
+    await expect(sync.refreshAtPlayback(STATION.stationuuid, STATION.roomId)).resolves.toBeNull();
+    expect(store.setBiliName).not.toHaveBeenCalled();
+    expect(store.rows.get(STATION.stationuuid)).toEqual({ name: "旧台名", biliNameFetchedAt: stale });
+  });
+
+  it("never rejects — a throwing fetch resolves null and only logs", async () => {
+    const store = makeStore({ [STATION.stationuuid]: { name: "旧台名", biliNameFetchedAt: T0 - DAY_MS } });
+    const fetcher = {
+      fetchRoomInfo: vi.fn(async () => {
+        throw new Error("network down");
+      }),
+    };
+    const sync = makeSync(store, fetcher);
+
+    await expect(sync.refreshAtPlayback(STATION.stationuuid, STATION.roomId)).resolves.toBeNull();
+    expect(store.setBiliName).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalled();
+  });
+
+  it("resolves null when the station is deleted at persist time (setBiliName false)", async () => {
+    const store = makeStore({ [STATION.stationuuid]: { name: "旧台名" } });
+    const fetcher = {
+      fetchRoomInfo: vi.fn(async () => {
+        store.rows.delete(STATION.stationuuid); // 拉取期间台被删除
+        return { title: "深夜电台", anchorName: "阿婆主" };
+      }),
+    };
+    const sync = makeSync(store, fetcher);
+
+    // 拉取成功但落盘时台已不存在：不持久化、也不同步正在播放。
+    await expect(sync.refreshAtPlayback(STATION.stationuuid, STATION.roomId)).resolves.toBeNull();
+    expect(store.rows.has(STATION.stationuuid)).toBe(false);
+  });
+
+  it("resolves null for empty ids and a missing station record, zero API calls", async () => {
+    const store = makeStore({});
+    const fetcher = makeFetcher({ title: "t", anchorName: "a" });
+    const sync = makeSync(store, fetcher);
+
+    await expect(sync.refreshAtPlayback("", STATION.roomId)).resolves.toBeNull();
+    await expect(sync.refreshAtPlayback(STATION.stationuuid, "")).resolves.toBeNull();
+    await expect(sync.refreshAtPlayback("missing-id", STATION.roomId)).resolves.toBeNull();
+    expect(fetcher.fetchRoomInfo).not.toHaveBeenCalled();
+  });
+
+  it("in-flight dedupe: a concurrent second trigger resolves null, one fetch total", async () => {
+    const store = makeStore({ [STATION.stationuuid]: { name: "旧台名" } });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const fetcher = {
+      fetchRoomInfo: vi.fn(async () => {
+        await gate;
+        return { title: "深夜电台", anchorName: "阿婆主" };
+      }),
+    };
+    const sync = makeSync(store, fetcher);
+
+    const first = sync.refreshAtPlayback(STATION.stationuuid, STATION.roomId);
+    // 在飞期间的第二次触发：零额外接口调用，resolve null（不通知正在播放）。
+    await expect(sync.refreshAtPlayback(STATION.stationuuid, STATION.roomId)).resolves.toBeNull();
+    expect(fetcher.fetchRoomInfo).toHaveBeenCalledTimes(1);
+
+    release();
+    await expect(first).resolves.toBe("深夜电台 · 阿婆主");
+  });
+});
+
 describe("BiliStationNameSync.saveNamesAtImport — 导入时存名", () => {
   const entry = (over: Partial<BiliNameImportEntry> = {}): BiliNameImportEntry => ({
     stationuuid: STATION.stationuuid,
