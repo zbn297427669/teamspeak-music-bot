@@ -29,6 +29,11 @@ import {
 } from "./song-ref.js";
 import { splitTextIntoChunks } from "./text-chunk.js";
 import type { Logger } from "../logger.js";
+import {
+  DEAD_MIN_AUDIBLE_SEC,
+  SHORT_SEGMENT_STREAK,
+  type StationHealthSink,
+} from "../data/station-health.js";
 import { SHARED_QUEUE_OWNER, type BotDatabase, type ProfileConfig, type StoredSong } from "../data/database.js";
 import {
   isProviderEnabled,
@@ -213,6 +218,14 @@ export interface BotInstanceOptions {
   biliLiveResolver?: {
     fetchRoomInfo(roomId: string): Promise<{ title: string; anchorName: string } | null>;
   };
+  /**
+   * 【本地新增】死台健康层：失败计数（解析失败/超时、秒断）、判死阈值
+   * （连续 2 次或 24h 窗口内 3 次）、健康播放重置、冷却到期惰性解除、队列
+   * 推进自动跳过死台。结构化类型（StationHealthSink 子集），测试可传假件、
+   * 真实 StationHealthStore 直接可用；缺席 = 不做死台检测（行为与引入前
+   * 完全一致，现有测试不受影响）。
+   */
+  stationHealth?: StationHealthSink;
 }
 
 export interface BotStatus {
@@ -274,6 +287,15 @@ function applyStreamProxy(
   }
   const isRadio = song.live === true || song.platform === "radio";
   player.setStreamProxy?.(isRadio ? (config?.radioProxy || null) : null);
+}
+
+/**
+ * 【本地新增】队列条目是否属于死台检测的对象：radio 平台（目录电台 / 本地电台 /
+ * B站直播 / YouTube 直播都投影为它）或显式标记 live。写成模块函数而不是私有
+ * 方法——同 applyStreamProxy 的理由：本仓库不少测试是按字段拼的假 BotInstance。
+ */
+function isLiveTrackForHealth(song: QueuedSong | null | undefined): boolean {
+  return !!song && (song.platform === "radio" || song.live === true);
 }
 
 export class BotInstance extends EventEmitter {
@@ -368,6 +390,10 @@ export class BotInstance extends EventEmitter {
     failedHosts: Set<string>;
     /** Live (radio) re-dial: there is no position to resume from, only re-connect. */
     live: boolean;
+    /** 【本地新增】死台检测（per-outage）：连续秒断段计数，以及本曲是否已记过
+     *  失败（判据 A/B 共享，防同一次断流重复计）。 */
+    shortStreak: number;
+    failNoted: boolean;
   } | null = null;
   private playGate: Promise<unknown> = Promise.resolve();
   /** Per-bot Jellyfin playback-report session (start / ~10s progress / stop).
@@ -385,6 +411,11 @@ export class BotInstance extends EventEmitter {
    * 「解析硬失败/直播已结束（计）」。每次起播重置为 null。
    */
   private liveGiveupReason: "not-live" | "resolve-failed" | null = null;
+  /**
+   * 【本地新增】死台健康层；null = 不做死台检测（失败不计、队列不跳过）。
+   * 见 BotInstanceOptions.stationHealth。
+   */
+  private stationHealth: StationHealthSink | null = null;
 
   constructor(options: BotInstanceOptions) {
     super();
@@ -404,6 +435,7 @@ export class BotInstance extends EventEmitter {
     this.logger = options.logger.child({ botId: this.id });
     this.avatarStore = options.avatarStore;
     this.biliLiveResolver = options.biliLiveResolver ?? null;
+    this.stationHealth = options.stationHealth ?? null;
 
     this.tsClient = new TS3Client(options.tsOptions, this.logger);
     this.openProtocol = new OpenProtocolManager({
@@ -705,6 +737,9 @@ export class BotInstance extends EventEmitter {
       this._applyKeepWarm("end");
       this._startIdlePoller();
       this._startJellyfinReportPoller();
+      // 可选调用：本仓库不少测试是按字段拼的假 BotInstance（见 applyStreamProxy
+      // 注释），新增私有方法在那些对象上不存在；缺席 = 不做死台健康轮询。
+      this._startStationHealthPoller?.();
       this.openProtocol?.scheduleAnnounce();
     });
 
@@ -1222,6 +1257,37 @@ export class BotInstance extends EventEmitter {
     setTimeout(tick, 10_000);
   }
 
+  /**
+   * 【本地新增】~10s 死台健康轮询：电台稳定播满 LIVE_STABLE_S 即视为健康证据
+   * （重置连续失败计数；已标记则提前解除复活）。reconnectLiveStream 的段末钩子
+   * 只覆盖「断了又重连」的路径；一直不断流的台需要这个轮询给出健康证明。
+   * 仿 _startJellyfinReportPoller：自续 timeout、由 this.connected 守护，无需
+   * 显式拆除。每个播放会话至多记一次健康（noteHealthy 本身幂等，这里只是
+   * 避免无意义的磁盘读）。
+   */
+  private _startStationHealthPoller(): void {
+    const health = this.stationHealth;
+    if (!health) return;
+    let notedSession = -1;
+    const tick = () => {
+      if (!this.connected) return;
+      const current = this.queue.current();
+      if (
+        isLiveTrackForHealth(current) &&
+        this.player.getState() === "playing" &&
+        this.player.getElapsed() >= BotInstance.LIVE_STABLE_S
+      ) {
+        const session = this.player.getPlaybackSessionId();
+        if (session !== notedSession) {
+          notedSession = session;
+          health.noteHealthy(current!.id);
+        }
+      }
+      setTimeout(tick, 10_000);
+    };
+    setTimeout(tick, 10_000);
+  }
+
   private _scheduleIdleCheck(): void {
     if (this.idleTimer !== null) return; // 已经在倒计时，不重复创建
     const minutes = this.config.idleTimeoutMinutes ?? 0;
@@ -1592,6 +1658,12 @@ export class BotInstance extends EventEmitter {
             },
             "No URL available, skipping",
           );
+          // 【本地新增】死台检测：电台流地址解析失败/超时（含硬超时）计一次
+          // 失败。notLive / noRetry 终态不走本回调——未开播不计（主播下播还
+          // 会复活），解析硬失败在下方单独计。
+          if (this.stationHealth && isLiveTrackForHealth(song)) {
+            this.stationHealth.noteFailure(song.id, "流 URL 解析失败/超时");
+          }
         },
       });
       // 直播台的两种终态（解析器已耗尽其内部双通道/风控重试，通用预算不再重复）：
@@ -1620,6 +1692,14 @@ export class BotInstance extends EventEmitter {
             message: "直播流解析失败",
             upstream: { reason: result.error },
           });
+          // 【本地新增】死台检测：直播流解析硬失败（如 YouTube 直播已结束）
+          // 计一次失败；未开播（notLive）不计。
+          if (this.stationHealth && isLiveTrackForHealth(song)) {
+            this.stationHealth.noteFailure(
+              song.id,
+              result.error ? `直播流解析失败：${result.error}` : "直播流解析失败",
+            );
+          }
         }
         return false;
       }
@@ -1844,6 +1924,7 @@ export class BotInstance extends EventEmitter {
       this.streamRecovery = {
         song, attempts: 0, position, session: endedSession, generation,
         pauseRequested: false, inFlight: false, failedHosts: new Set(), live: false,
+        shortStreak: 0, failNoted: false,
       };
     }
     const state = this.streamRecovery!;
@@ -1957,10 +2038,37 @@ export class BotInstance extends EventEmitter {
         song, attempts: 0, position: 0, session: endedSession,
         generation, pauseRequested: false, inFlight: false,
         failedHosts: new Set(), live: true,
+        shortStreak: 0, failNoted: false,
       };
     }
     const state = this.streamRecovery!;
     if (state.inFlight) return true;
+    // 【本地新增】死台检测（段末评估，对应 kook _dead_segment_outcome）：
+    // elapsed = 刚结束一段的实际播放时长（play() 会重置帧计数）。
+    //  - 稳定播满一段（≥ LIVE_STABLE_S）：健康证据 → noteHealthy 重置连续
+    //    失败计数（已标记的台稳定播放 = 复活，提前解除）；只打断秒断连击，
+    //    不清 failNoted（一次起播至多记一次失败，与 kook 一致）。
+    //  - 秒断段（< DEAD_MIN_AUDIBLE_SEC）：连续 SHORT_SEGMENT_STREAK 段且
+    //    本曲未记过 → 先记一次失败（判据 B，不等重连预算耗尽）。
+    //  - 出声达标但未稳定：只打断连击。
+    if (this.stationHealth && isLiveTrackForHealth(song)) {
+      const segElapsed = this.player.getElapsed();
+      if (segElapsed >= BotInstance.LIVE_STABLE_S) {
+        this.stationHealth.noteHealthy(song.id);
+        state.shortStreak = 0;
+      } else if (segElapsed < DEAD_MIN_AUDIBLE_SEC) {
+        state.shortStreak++;
+        if (state.shortStreak >= SHORT_SEGMENT_STREAK && !state.failNoted) {
+          state.failNoted = true;
+          this.stationHealth.noteFailure(
+            song.id,
+            `秒断：连续 ${state.shortStreak} 段出声 < ${DEAD_MIN_AUDIBLE_SEC}s`,
+          );
+        }
+      } else {
+        state.shortStreak = 0;
+      }
+    }
     // Budget is per outage, not per lifetime: a re-dial that actually played on
     // for a while means this is a new interruption, so the station may retry
     // that many times over again. Elapsed is the marker rather than the session
@@ -1971,6 +2079,17 @@ export class BotInstance extends EventEmitter {
       state.attempts = 0;
     }
     if (state.attempts >= BotInstance.MAX_LIVE_RECONNECTS) {
+      // 【本地新增】死台判据 A（对应 kook _dead_giveup_outcome）：预算耗尽
+      // 且本段出声低于阈值 → 记一次秒断失败；本曲已记过（判据 B）不重复计。
+      if (this.stationHealth && isLiveTrackForHealth(song) && !state.failNoted) {
+        const segElapsed = this.player.getElapsed();
+        if (segElapsed < DEAD_MIN_AUDIBLE_SEC) {
+          this.stationHealth.noteFailure(
+            song.id,
+            `秒断：重连预算耗尽，本段仅出声 ${segElapsed.toFixed(1)}s`,
+          );
+        }
+      }
       this.logger.warn(
         { songId: song.id, attempts: state.attempts },
         "Live stream keeps dying — giving up and advancing",
@@ -2022,6 +2141,15 @@ export class BotInstance extends EventEmitter {
       }
       if (!isCurrent()) return cancelled();
       if (gaveUpReason) {
+        // 【本地新增】死台计数：重连时解析硬失败（如 YouTube 直播已结束）计
+        // 一次失败；未开播（B站主播下播）不计——房间随时会复活。
+        if (
+          gaveUpReason === "resolve-failed" &&
+          this.stationHealth &&
+          isLiveTrackForHealth(song)
+        ) {
+          this.stationHealth.noteFailure(song.id, "直播已结束（重连解析失败）");
+        }
         this.logger.info(
           { songId: song.id, name: song.name, reason: gaveUpReason },
           "Live stream ended for good — stopping reconnect",
@@ -2925,6 +3053,39 @@ export class BotInstance extends EventEmitter {
       }
       return null;
     };
+    // 【本地新增】死台跳过（自动推进路径，对应 kook 取歌时的死台过滤）：避开
+    // 已标记死台（目录电台 / 本地电台 / B站直播 / YouTube 直播都算）；队列全
+    // 死时照播——「绝不 fail to play」兜底。明确点台播放（cmdPlay / web play
+    // 路径）不走这里，死台仍可被明确点开（点开且稳定播放会触发复活）。
+    // 返回的候选必须与队列指针一致（resolveAndPlay / unchanged 守卫读
+    // queue.current()）：正常路径下返回值就是队列最后一次抽取；全死兜底时若
+    // 指针被 blocked-platform 抽取带走，用 playAt 修回将播的死台。
+    const health = this.stationHealth;
+    const isDeadTrack = (t: QueuedSong | null): boolean =>
+      !!health && !!t && isLiveTrackForHealth(t) && health.isDead(t.id);
+    const takeCandidate = (): QueuedSong | null => {
+      const first = nextCandidate();
+      if (!first || !isDeadTrack(first)) return first;
+      this.logger.info(
+        { songId: first.id, name: first.name },
+        "队列推进跳过死台（已标记，自动避开）",
+      );
+      let lastDead: QueuedSong = first;
+      for (let i = 0; i < this.queue.size() * 2; i++) {
+        const alt = nextCandidate();
+        if (!alt) break;
+        if (!isDeadTrack(alt)) return alt;
+        this.logger.info({ songId: alt.id, name: alt.name }, "队列推进跳过死台（已标记，自动避开）");
+        lastDead = alt;
+      }
+      this.logger.info(
+        { songId: lastDead.id, name: lastDead.name },
+        "队列全为死台，照播（死台兜底：绝不 fail to play）",
+      );
+      const idx = this.queue.list().indexOf(lastDead);
+      if (idx >= 0 && this.queue.getCurrentIndex() !== idx) this.queue.playAt(idx);
+      return lastDead;
+    };
     const generation = this.lifecycleGeneration;
     const unchanged = (song: QueuedSong, request: symbol | undefined) =>
       this.connected && this.lifecycleGeneration === generation &&
@@ -2932,7 +3093,7 @@ export class BotInstance extends EventEmitter {
     try {
       if (this.player.getState() !== "idle") this.player.stop(true);
       this.voteSkipUsers.clear();
-      const next = this.queue.next();
+      const next = takeCandidate();
       if (next) {
         const playback = this.resolveAndPlay(next, captureFailure);
         const request = this.playbackRequest;
@@ -2940,7 +3101,7 @@ export class BotInstance extends EventEmitter {
         if (!started && !unchanged(next, request)) return false;
         if (!started) {
           for (let i = 0; i < maxRetries && this.connected; i++) {
-            const retry = nextCandidate();
+            const retry = takeCandidate();
             if (!retry) break;
             const retryPlayback = this.resolveAndPlay(retry, captureFailure);
             const retryRequest = this.playbackRequest;
@@ -2962,7 +3123,7 @@ export class BotInstance extends EventEmitter {
         // Queue exhausted — in FM Random mode, refill and continue
         if (this.isFmMode) {
           await this.refillFm();
-          const refillNext = this.queue.next();
+          const refillNext = takeCandidate();
           if (refillNext) {
             const refillPlayback = this.resolveAndPlay(refillNext, captureFailure);
             const refillRequest = this.playbackRequest;

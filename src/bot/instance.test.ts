@@ -2845,3 +2845,366 @@ describe("resolveAndPlay — live-station terminal states & B站 wiring", () => 
     expect(player.play).toHaveBeenCalledWith("http://cdn/x.mp3", 0, 200, false);
   });
 });
+
+// --- 死台健康层接线（本地新增，segment 3） ---------------------------------
+// BotInstance 只依赖 StationHealthSink 结构化子集（noteFailure/noteHealthy/
+// isDead）：解析失败计数、直播段末评估（秒断判据 A/B + 健康重置）、重连解析
+// 终态计数、队列推进跳过死台、健康轮询。缺席 stationHealth 时一切行为与
+// 引入前一致（上面的既有测试即证明）。
+describe("dead-station health hooks", () => {
+  function healthSink() {
+    return {
+      noteFailure: vi.fn((_id: string, _reason: string) => false),
+      noteHealthy: vi.fn((_id: string) => false),
+      isDead: vi.fn((_id: string) => false),
+    };
+  }
+  function radioStation(id = "st-1") {
+    return { ...spotifySong(), id, platform: "radio" as const, live: true, url: "http://r.test/x" };
+  }
+  const resolveAndPlayHook = BotInstance.prototype.resolveAndPlay as (
+    this: unknown,
+    song: any,
+    onFailure?: (failure: any) => void,
+  ) => Promise<boolean>;
+
+  describe("resolveAndPlay — failure counting", () => {
+    it("counts a radio resolve exhaustion as one failure", async () => {
+      const health = healthSink();
+      const ctx = makeResolveCtx({
+        controller: makeController(),
+        player: makePlayer(),
+        url: "",
+      });
+      ctx.stationHealth = health;
+      ctx.getProviderFor.mockReturnValue({ getSongUrl: async () => ({ url: "" }) });
+
+      const ok = await resolveAndPlayHook.call(ctx, radioStation());
+
+      expect(ok).toBe(false);
+      expect(health.noteFailure).toHaveBeenCalledWith("st-1", "流 URL 解析失败/超时");
+    });
+
+    it("counts a noRetry hard failure with the resolver's reason", async () => {
+      const health = healthSink();
+      const ctx = makeResolveCtx({
+        controller: makeController(),
+        player: makePlayer(),
+        url: "",
+      });
+      ctx.stationHealth = health;
+      ctx.getProviderFor.mockReturnValue({
+        getSongUrl: async () => ({ url: "", noRetry: true, error: "直播已结束" }),
+      });
+
+      const ok = await resolveAndPlayHook.call(ctx, radioStation());
+
+      expect(ok).toBe(false);
+      expect(health.noteFailure).toHaveBeenCalledWith("st-1", "直播流解析失败：直播已结束");
+    });
+
+    it("never counts not-live — 主播下播还会复活", async () => {
+      const health = healthSink();
+      const ctx = makeResolveCtx({
+        controller: makeController(),
+        player: makePlayer(),
+        url: "",
+      });
+      ctx.stationHealth = health;
+      ctx.getProviderFor.mockReturnValue({ getSongUrl: async () => ({ url: "", notLive: true }) });
+
+      const ok = await resolveAndPlayHook.call(ctx, radioStation());
+
+      expect(ok).toBe(false);
+      expect(health.noteFailure).not.toHaveBeenCalled();
+    });
+
+    it("never counts non-radio tracks, however they fail", async () => {
+      const health = healthSink();
+      const ctx = makeResolveCtx({
+        controller: makeController(),
+        player: makePlayer(),
+        url: "",
+      });
+      ctx.stationHealth = health;
+      ctx.getProviderFor.mockReturnValue({ getSongUrl: async () => ({ url: "" }) });
+
+      const ok = await resolveAndPlayHook.call(ctx, { ...spotifySong(), platform: "netease" });
+
+      expect(ok).toBe(false);
+      expect(health.noteFailure).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("reconnectLiveStream — segment evaluation", () => {
+    beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }));
+    afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+    const reconnectLiveStream = (BotInstance.prototype as any).reconnectLiveStream as (
+      this: unknown,
+      song: unknown,
+    ) => Promise<boolean>;
+
+    function makeHealthCtx(opts: { notLive?: boolean; noRetry?: boolean; song?: any } = {}) {
+      const health = healthSink();
+      const song: any = opts.song ?? radioStation();
+      let state: "idle" | "playing" = "idle";
+      let elapsed = 0;
+      let session = 1;
+      const provider = {
+        getSongUrl: vi.fn(async () =>
+          opts.notLive
+            ? { url: "", notLive: true }
+            : opts.noRetry
+              ? { url: "", noRetry: true, error: "直播已结束" }
+              : { url: "http://fresh.test/live" },
+        ),
+      };
+      const ctx: any = {
+        song,
+        provider,
+        connected: true,
+        lifecycleGeneration: 0,
+        effectiveDuration: 0,
+        streamRecovery: null,
+        stationHealth: health,
+        queue: { current: vi.fn(() => song) },
+        player: {
+          getElapsed: vi.fn(() => elapsed),
+          getState: vi.fn(() => state),
+          getPlaybackSessionId: vi.fn(() => session),
+          play: vi.fn(() => { state = "playing"; session++; elapsed = 0; }),
+          pause: vi.fn(),
+        },
+        getProviderFor: vi.fn(() => provider),
+        logger: { warn: vi.fn(), info: vi.fn() },
+        emit: vi.fn(),
+        drop: () => { state = "idle"; },
+        playedFor: (seconds: number) => { elapsed = seconds; },
+      };
+      return { ctx, health };
+    }
+
+    async function reconnect(ctx: any): Promise<boolean> {
+      const p = reconnectLiveStream.call(ctx, ctx.song);
+      await vi.advanceTimersByTimeAsync(120_000);
+      return p;
+    }
+
+    it("counts one failure after 3 consecutive instant-death segments (criterion B)", async () => {
+      const { ctx, health } = makeHealthCtx();
+      for (const secs of [3, 2, 4, 3]) {
+        ctx.drop();
+        ctx.playedFor(secs);
+        await reconnect(ctx);
+      }
+      // 判据 B 在第 3 段触发，第 4 段不再重复计（一次起播至多记一次）。
+      expect(health.noteFailure).toHaveBeenCalledTimes(1);
+      expect(health.noteFailure).toHaveBeenCalledWith("st-1", "秒断：连续 3 段出声 < 10s");
+      expect(health.noteHealthy).not.toHaveBeenCalled();
+    });
+
+    it("notes healthy once a segment plays stably past LIVE_STABLE_S", async () => {
+      const { ctx, health } = makeHealthCtx();
+      ctx.drop();
+      ctx.playedFor(90);
+      expect(await reconnect(ctx)).toBe(true);
+      expect(health.noteHealthy).toHaveBeenCalledWith("st-1");
+      expect(health.noteFailure).not.toHaveBeenCalled();
+      // 重连预算被健康播放重置：还能继续重连。
+      expect(ctx.streamRecovery.attempts).toBe(1);
+    });
+
+    it("counts a give-up with an instant-death last segment (criterion A)", async () => {
+      const { ctx, health } = makeHealthCtx();
+      // 4 段 15s：出声达标但未稳定，只打断秒断连击，不计数。
+      for (let i = 0; i < 4; i++) {
+        ctx.drop();
+        ctx.playedFor(15);
+        await reconnect(ctx);
+      }
+      // 第 5 段也是 15s（预算耗尽前最后一次重连），第 6 段秒断 5s → 放弃。
+      ctx.drop();
+      ctx.playedFor(15);
+      await reconnect(ctx);
+      ctx.drop();
+      ctx.playedFor(5);
+      expect(await reconnect(ctx)).toBe(false);
+      expect(health.noteFailure).toHaveBeenCalledTimes(1);
+      expect(health.noteFailure).toHaveBeenCalledWith(
+        "st-1",
+        "秒断：重连预算耗尽，本段仅出声 5.0s",
+      );
+    });
+
+    it("does not count a give-up whose last segment played long enough", async () => {
+      const { ctx, health } = makeHealthCtx();
+      for (const secs of [15, 15, 15, 15, 15, 20]) {
+        ctx.drop();
+        ctx.playedFor(secs);
+        await reconnect(ctx);
+      }
+      expect(health.noteFailure).not.toHaveBeenCalled();
+    });
+
+    it("counts a reconnect resolve hard-failure (直播已结束) but never not-live", async () => {
+      const ended = makeHealthCtx({ noRetry: true });
+      ended.ctx.drop();
+      expect(await reconnect(ended.ctx)).toBe(false);
+      expect(ended.health.noteFailure).toHaveBeenCalledTimes(1);
+      expect(ended.health.noteFailure).toHaveBeenCalledWith("st-1", "直播已结束（重连解析失败）");
+
+      const notLive = makeHealthCtx({ notLive: true });
+      notLive.ctx.drop();
+      expect(await reconnect(notLive.ctx)).toBe(false);
+      expect(notLive.health.noteFailure).not.toHaveBeenCalled();
+    });
+
+    it("keeps silent for non-live tracks even with a health layer", async () => {
+      const vod = { ...spotifySong(), platform: "netease" as const, duration: 200 };
+      const { ctx, health } = makeHealthCtx({ song: vod });
+      ctx.drop();
+      ctx.playedFor(90);
+      await reconnect(ctx);
+      expect(health.noteHealthy).not.toHaveBeenCalled();
+      expect(health.noteFailure).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("playNext — dead-station skipping", () => {
+    function makeAdvanceCtx(queue: PlayQueue, health: ReturnType<typeof healthSink> | null) {
+      return {
+        connected: true,
+        queue,
+        player: makePlayer(),
+        voteSkipUsers: new Set<string>(),
+        stationHealth: health ?? undefined,
+        _applyKeepWarm: vi.fn(),
+        resolveAndPlay: vi.fn(async (_song: any, _onFailure?: any) => true),
+        profileManager: { onSongChange: vi.fn(async () => {}) },
+        sweepLocalAudio: vi.fn(),
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+        emit: vi.fn(),
+      };
+    }
+
+    it("skips a dead station and plays the next live one", async () => {
+      const queue = new PlayQueue();
+      queue.add(radioStation("dead-1"));
+      queue.add(radioStation("dead-2"));
+      queue.add(radioStation("live-1"));
+      queue.playAt(0);
+      const health = healthSink();
+      health.isDead.mockImplementation((id: string) => id.startsWith("dead"));
+      const ctx = makeAdvanceCtx(queue, health);
+
+      expect(await playNext.call(ctx)).toBe(true);
+      expect(ctx.resolveAndPlay.mock.calls.map(([track]: any) => track.id)).toEqual(["live-1"]);
+      // 队列指针与将播曲目一致（resolveAndPlay / unchanged 守卫读 current()）。
+      expect(queue.current()?.id).toBe("live-1");
+    });
+
+    it("plays a dead station anyway when the queue is all dead", async () => {
+      const queue = new PlayQueue();
+      queue.add(radioStation("dead-1"));
+      queue.add(radioStation("dead-2"));
+      queue.playAt(0);
+      const health = healthSink();
+      health.isDead.mockReturnValue(true);
+      const ctx = makeAdvanceCtx(queue, health);
+
+      expect(await playNext.call(ctx)).toBe(true);
+      const played = ctx.resolveAndPlay.mock.calls[0][0] as any;
+      expect(played.id).toBe("dead-2");
+      expect(queue.current()?.id).toBe("dead-2");
+    });
+
+    it("never consults the health layer for non-radio tracks", async () => {
+      const queue = new PlayQueue();
+      queue.add({ ...spotifySong(), id: "s1", platform: "netease" });
+      queue.add({ ...spotifySong(), id: "s2", platform: "netease" });
+      queue.playAt(0);
+      const health = healthSink();
+      health.isDead.mockReturnValue(true);
+      const ctx = makeAdvanceCtx(queue, health);
+
+      expect(await playNext.call(ctx)).toBe(true);
+      // 抽到的是 s2（netease）：平台守卫短路，isDead 根本不被问。
+      expect(health.isDead).not.toHaveBeenCalled();
+      expect((ctx.resolveAndPlay.mock.calls[0][0] as any).platform).toBe("netease");
+    });
+
+    it("advances exactly like before when no health layer is wired", async () => {
+      const queue = new PlayQueue();
+      // 首抽必是 dead-1：它前面垫一首正在播的（playAt(0) 后 next() 抽 index 1）。
+      queue.add({ ...spotifySong(), id: "s0", platform: "netease" });
+      queue.add(radioStation("dead-1"));
+      queue.add(radioStation("live-1"));
+      queue.playAt(0);
+      const ctx = makeAdvanceCtx(queue, null);
+
+      expect(await playNext.call(ctx)).toBe(true);
+      // 健康层缺席：即使 isDead 桩会判死也照常抽到 dead-1（不跳过）。
+      expect((ctx.resolveAndPlay.mock.calls[0][0] as any).id).toBe("dead-1");
+    });
+  });
+
+  describe("_startStationHealthPoller", () => {
+    beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }));
+    afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+    it("notes healthy once per playback session after a stable minute, and stops when disconnected", async () => {
+      const health = healthSink();
+      const song = radioStation("st-1");
+      let elapsed = 0;
+      let session = 7;
+      const ctx: any = {
+        stationHealth: health,
+        connected: true,
+        queue: { current: () => song },
+        player: {
+          getState: () => "playing",
+          getElapsed: () => elapsed,
+          getPlaybackSessionId: () => session,
+        },
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      };
+      (BotInstance.prototype as any)._startStationHealthPoller.call(ctx);
+
+      // 不到 60s：不记健康。
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(health.noteHealthy).not.toHaveBeenCalled();
+
+      // 稳定播满：记一次；同一会话内后续 tick 不重复记。
+      elapsed = 61;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(health.noteHealthy).toHaveBeenCalledTimes(1);
+      expect(health.noteHealthy).toHaveBeenCalledWith("st-1");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(health.noteHealthy).toHaveBeenCalledTimes(1);
+
+      // 新会话（重连/换台）再稳定：再记一次。
+      session = 8;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(health.noteHealthy).toHaveBeenCalledTimes(2);
+
+      // 断连后轮询自停。
+      ctx.connected = false;
+      session = 9;
+      elapsed = 200;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(health.noteHealthy).toHaveBeenCalledTimes(2);
+    });
+
+    it("is inert without a health layer", () => {
+      const ctx: any = {
+        connected: true,
+        queue: { current: () => radioStation() },
+        player: { getState: () => "playing", getElapsed: () => 999, getPlaybackSessionId: () => 1 },
+      };
+      expect(() =>
+        (BotInstance.prototype as any)._startStationHealthPoller.call(ctx),
+      ).not.toThrow();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+});

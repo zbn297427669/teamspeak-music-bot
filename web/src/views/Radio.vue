@@ -191,7 +191,7 @@
             v-for="s in favorites"
             :key="`fav-${s.id}`"
             class="station-card hover-scale"
-            :class="[statusClass(s), { active: liveStation?.id === s.id }]"
+            :class="[statusClass(s), { active: liveStation?.id === s.id, dead: isDeadStation(s) }]"
             @click="playStation(s)"
           >
             <div class="station-cover">
@@ -201,7 +201,9 @@
             <div class="station-body">
               <div class="station-name" :title="s.name">{{ s.name }}</div>
               <div class="station-meta" :title="stationMeta(s)">{{ stationMeta(s) }}</div>
-              <div class="station-tags" :title="stationTags(s)">{{ stationTags(s) }}</div>
+              <div class="station-tags" :title="stationTags(s)">
+                <span v-if="isDeadStation(s)" class="dead-chip" :title="deadTitle(s)">死台</span>{{ stationTags(s) }}
+              </div>
               <div class="station-footer">
                 <span class="station-state" :class="statusOf(s).state" :title="statusTitle(s)">
                   <span class="state-dot" />{{ statusLabel(s) }}
@@ -212,6 +214,14 @@
                   </button>
                   <button class="station-add" title="添加到队列" @click.stop="addStation(s)">
                     <Icon icon="mdi:playlist-plus" />
+                  </button>
+                  <button
+                    v-if="canManageStations && isDeadStation(s)"
+                    class="station-add station-revive"
+                    :title="deadTitle(s)"
+                    @click.stop="clearDead(s)"
+                  >
+                    <Icon icon="mdi:heart-plus" />
                   </button>
                 </div>
               </div>
@@ -266,7 +276,7 @@
               v-for="s in localByGroup(g.name)"
               :key="s.id"
               class="station-card hover-scale"
-              :class="[statusClass(s), { active: liveStation?.id === s.id }]"
+              :class="[statusClass(s), { active: liveStation?.id === s.id, dead: isDeadStation(s) }]"
               @click="playStation(s)"
             >
               <div class="station-cover">
@@ -277,6 +287,7 @@
                 <div class="station-name" :title="s.name">{{ s.name }}</div>
                 <div class="station-meta" :title="stationMeta(s)">{{ stationMeta(s) }}</div>
                 <div class="station-tags" :title="stationTags(s)">
+                  <span v-if="isDeadStation(s)" class="dead-chip" :title="deadTitle(s)">死台</span>
                   <span class="local-chip">本地</span>{{ stationTags(s) }}
                 </div>
                 <div class="station-footer">
@@ -297,6 +308,14 @@
                     </button>
                     <button class="station-add" title="设置封面" @click.stop="openCoverEditor(s)">
                       <Icon icon="mdi:image-edit-outline" />
+                    </button>
+                    <button
+                      v-if="canManageStations && isDeadStation(s)"
+                      class="station-add station-revive"
+                      :title="deadTitle(s)"
+                      @click.stop="clearDead(s)"
+                    >
+                      <Icon icon="mdi:heart-plus" />
                     </button>
                     <button class="station-add station-remove" title="移除此电台" @click.stop="removeLocal(s)">
                       <Icon icon="mdi:trash-can-outline" />
@@ -387,7 +406,7 @@
             v-for="s in stations"
             :key="s.id"
             class="station-card hover-scale"
-            :class="[statusClass(s), { active: liveStation?.id === s.id }]"
+            :class="[statusClass(s), { active: liveStation?.id === s.id, dead: isDeadStation(s) }]"
             @click="playStation(s)"
           >
             <div class="station-cover">
@@ -397,7 +416,9 @@
             <div class="station-body">
               <div class="station-name" :title="s.name">{{ s.name }}</div>
               <div class="station-meta" :title="stationMeta(s)">{{ stationMeta(s) }}</div>
-              <div class="station-tags" :title="stationTags(s)">{{ stationTags(s) }}</div>
+              <div class="station-tags" :title="stationTags(s)">
+                <span v-if="isDeadStation(s)" class="dead-chip" :title="deadTitle(s)">死台</span>{{ stationTags(s) }}
+              </div>
               <div class="station-footer">
                 <span class="station-state" :class="statusOf(s).state" :title="statusTitle(s)">
                   <span class="state-dot" />{{ statusLabel(s) }}
@@ -413,6 +434,14 @@
                   </button>
                   <button class="station-add" title="添加到队列" @click.stop="addStation(s)">
                     <Icon icon="mdi:playlist-plus" />
+                  </button>
+                  <button
+                    v-if="canManageStations && isDeadStation(s)"
+                    class="station-add station-revive"
+                    :title="deadTitle(s)"
+                    @click.stop="clearDead(s)"
+                  >
+                    <Icon icon="mdi:heart-plus" />
                   </button>
                 </div>
               </div>
@@ -430,6 +459,7 @@ import { Icon } from '@iconify/vue';
 import axios from 'axios';
 import CoverArt from '../components/CoverArt.vue';
 import { usePlayerStore, type Song } from '../stores/player.js';
+import { useSession } from '../composables/useSession.js';
 import {
   DEFAULT_LOCAL_GROUP,
   filterLocalStations,
@@ -484,6 +514,7 @@ interface RadioSong extends Song {
 }
 
 const store = usePlayerStore();
+const { can } = useSession();
 
 const query = ref('');
 const country = ref('');
@@ -503,6 +534,53 @@ const checkingCount = ref(0);
 /** Starred stations, rendered as the pinned first section. */
 const favorites = ref<RadioSong[]>([]);
 const favoriteIds = computed(() => new Set(favorites.value.map((s) => s.id)));
+
+// ─── 死台标记（dead stations）──────────────────────────────────────────────
+// 播放侧健康层（StationHealthStore）记账判死；页面只做只读展示（徽标 + 置灰）
+// 与管理员解除。死台永远不被过滤：明确点开仍会播放，点开后稳定播放会提前解除
+// 标记（复活）——「队列全死照播」兜底在前端同样成立。
+interface DeadMark {
+  stationId: string;
+  /** Epoch seconds — 判死时刻，冷却期从此刻起算。 */
+  markedAt: number;
+  reason: string;
+  failStreak: number;
+}
+const deadMarks = ref<DeadMark[]>([]);
+const deadIds = computed(() => new Set(deadMarks.value.map((m) => m.stationId)));
+const canManageStations = computed(() => can('bot.manage'));
+
+function isDeadStation(s: Song): boolean {
+  return deadIds.value.has(s.id);
+}
+
+function deadTitle(s: Song): string {
+  const mark = deadMarks.value.find((m) => m.stationId === s.id);
+  if (!mark) return '死台（健康层已标记，自动推进将跳过）';
+  const when = new Date(mark.markedAt * 1000).toLocaleString();
+  return `死台：${mark.reason} · 标记于 ${when}。自动推进会跳过；点开播放稳定后即复活。`;
+}
+
+async function loadDead() {
+  try {
+    const res = await axios.get('/api/radio/dead');
+    deadMarks.value = res.data?.dead ?? [];
+  } catch {
+    // 死台标记是增强展示：接口缺席（旧后端 / radio 未启用）就当没有。
+    deadMarks.value = [];
+  }
+}
+
+async function clearDead(s: Song): Promise<void> {
+  try {
+    await axios.post(`/api/radio/dead/${encodeURIComponent(s.id)}/clear`);
+    await loadDead();
+    store.notify('已解除死台标记，电台复活', 'info');
+  } catch (e) {
+    const err = e as { response?: { data?: { error?: string } } };
+    store.notify(err.response?.data?.error ?? '解除死台标记失败', 'error');
+  }
+}
 
 /** Collapse preferences, persisted so the page opens the way it was left.
  *  Sections with no content default to collapsed; see radioSections.ts. */
@@ -1089,6 +1167,7 @@ onMounted(() => {
   loadFacets();
   loadLocal();
   loadFavorites();
+  loadDead();
   restartPolling();
 });
 
@@ -1688,6 +1767,29 @@ onUnmounted(() => {
   font-size: 10px;
   font-weight: var(--fw-regular);
   vertical-align: 1px;
+}
+
+// ─── 死台（播放健康层自动标记）──────────────────────────────────────────────
+// 死 ≠ 离线：可达性探测可能仍报在线（流活着，但机器人拉不动 / 只播几秒），
+// 所以置灰与徽标独立于状态灯。死台不过滤——明确点开仍能播，点开且稳定播放
+// 会提前解除标记（复活）。
+.station-card.dead {
+  opacity: 0.55;
+}
+
+.dead-chip {
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--hover-bg);
+  color: var(--color-paused);
+  font-size: 10px;
+  font-weight: var(--fw-regular);
+  vertical-align: 1px;
+}
+
+.station-revive {
+  &:hover { color: var(--color-online) !important; }
 }
 
 .station-remove {

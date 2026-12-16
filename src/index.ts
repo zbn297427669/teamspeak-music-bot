@@ -14,6 +14,7 @@ import { KugouProvider } from "./music/kugou.js";
 import { JellyfinProvider } from "./music/jellyfin.js";
 import { RadioProvider } from "./music/radio.js";
 import { LocalRadioStore } from "./music/radio-local.js";
+import { StationHealthStore } from "./data/station-health.js";
 import { BiliLiveResolver } from "./music/bilibili-live.js";
 import { YouTubeLiveResolver } from "./music/youtube.js";
 import { SpotifyProvider } from "./music/spotify/provider.js";
@@ -38,6 +39,9 @@ const COOKIE_DIR = path.join(DATA_DIR, "cookies");
 const AVATAR_DIR = path.join(DATA_DIR, "avatars");
 const LOCAL_AUDIO_DIR = path.join(DATA_DIR, "local-audio");
 const LOCAL_RADIO_PATH = path.join(DATA_DIR, "local-radio.json");
+// 【本地新增】死台健康层持久化文件（失败计数 / 死台标记），与 local-radio.json
+// 同目录同风格：原子写、可手读、重启不丢。
+const STATION_HEALTH_PATH = path.join(DATA_DIR, "station-health.json");
 const SPOTIFY_DATA_DIR = path.join(DATA_DIR, "spotify");
 const STATIC_DIR = path.join(ROOT_DIR, "web", "dist");
 
@@ -123,6 +127,10 @@ async function main() {
   // (M3U/URL) come from a JSON file next to config.json so they survive
   // restarts and container rebuilds with the rest of the persisted data.
   const radioLocalStore = new LocalRadioStore(LOCAL_RADIO_PATH, logger);
+  // 【本地新增】死台自动标记：电台（目录 / 本地导入 / B站直播 / YouTube 直播）
+  // 解析失败、秒断累计到阈值即标记死台，队列推进自动跳过；健康播放重置计数，
+  // 24h 冷却到期或手动解除后复活。所有方法不抛异常，文件故障降级为「无标记」。
+  const stationHealth = new StationHealthStore(STATION_HEALTH_PATH, logger);
   // 【本地新增】B站直播间解析器：主通道纯音频 API + yt-dlp 兜底，强制直连
   // （国内源）。buvid3 持久化在数据目录（.gitignore 已排除 /data/），绝不写
   // 真实账号信息。同一个实例既给 RadioProvider 解析流地址，也给 BotInstance
@@ -191,7 +199,8 @@ async function main() {
     spotifyOAuth,
     jellyfinProvider,
     radioProvider,
-    biliLiveResolver
+    biliLiveResolver,
+    stationHealth
   );
   await botManager.loadSavedBots();
 
@@ -208,6 +217,7 @@ async function main() {
     jellyfinProvider,
     radioProvider,
     radioLocalStore,
+    stationHealth,
     database: db,
     avatarStore,
     config,

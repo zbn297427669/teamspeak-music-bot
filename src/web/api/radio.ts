@@ -29,6 +29,7 @@ import {
   bilibiliStationUrl,
 } from "../../music/bilibili-live.js";
 import { YOUTUBE_LIVE_GROUP, isYouTubeLiveUrl } from "../../music/youtube.js";
+import type { StationHealthStore } from "../../data/station-health.js";
 import { fetchStreamMetadata } from "../../music/radio-metadata.js";
 import { createProxiedFetch } from "../../net/proxy.js";
 import { isProviderEnabled, type BotConfig } from "../../data/config.js";
@@ -45,6 +46,9 @@ export interface RadioRouterOptions {
   /** Operator-imported station storage. Omitted in tests that only exercise
    *  directory endpoints. */
   localStore?: LocalRadioStore;
+  /** 【本地新增】死台健康层（data/station-health.json）：驱动 /dead 标记列表与
+   *  手动解除。缺席 = 死台接口返回空列表（行为与引入前一致）。 */
+  stationHealth?: StationHealthStore;
   /** `fetch` injection for the reachability probe (tests never touch a network). */
   fetchImpl?: typeof fetch;
 }
@@ -224,6 +228,7 @@ export function createRadioRouter(
   const router = express.Router();
   const radio = provider instanceof RadioProvider ? provider : null;
   const localStore = options.localStore ?? null;
+  const stationHealth = options.stationHealth ?? null;
   const cache = new Map<string, CacheEntry>();
   const statusCache = new Map<string, { at: number; value: StationStatusResponse }>();
   // 【本地】在线探测打的是电台自己的流地址，跟音频走同一个代理才判得准；
@@ -551,6 +556,35 @@ export function createRadioRouter(
     const removed = localStore.clear();
     cache.clear();
     res.json({ ok: true, removed });
+  });
+
+  // ─── 死台标记（dead stations）────────────────────────────────────────────
+  //
+  // 播放侧（BotInstance + StationHealthStore）负责记账与判死；这里只暴露
+  // 「当前有哪些死台」与「手动解除」。解除是管理操作（bot.manage），与导入/
+  // 删除同级——死台标记影响所有用户的自动推进。列表读取对所有登录角色开放
+  // （徽标/置灰是只读展示）。
+  //
+  // 死台只被自动推进跳过，永远不过滤：owner 明确点开死台仍会播放（「队列全
+  // 死照播」兜底），点开且稳定播放会触发复活（提前解除标记）。
+
+  router.get("/dead", (_req, res) => {
+    if (!requireRadio(res)) return;
+    res.json({ dead: stationHealth?.listMarks() ?? [] });
+  });
+
+  router.post("/dead/:id/clear", requireStationAdmin, (req, res) => {
+    if (!requireRadio(res)) return;
+    if (!stationHealth) {
+      unavailable(res);
+      return;
+    }
+    // clearMark 为 false = 没有标记可解（或健康层降级），与 kook 一致回 404。
+    if (!stationHealth.clearMark(req.params.id)) {
+      res.status(404).json({ error: "该电台没有死台标记" });
+      return;
+    }
+    res.json({ ok: true, dead: stationHealth.listMarks() });
   });
 
   router.get("/stations/:id", async (req, res) => {

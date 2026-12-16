@@ -15,6 +15,7 @@ import { createBotRouter } from "./api/bot.js";
 import { createMusicRouter } from "./api/music.js";
 import { createRadioRouter } from "./api/radio.js";
 import type { LocalRadioStore } from "../music/radio-local.js";
+import type { StationHealthStore } from "../data/station-health.js";
 import { createPlayerRouter } from "./api/player.js";
 import { createAuthRouter } from "./api/auth.js";
 import { createSessionRouter } from "./api/session.js";
@@ -67,6 +68,9 @@ export interface WebServerOptions {
   /** Operator-imported radio stations (data/local-radio.json). Optional so
    *  tests that only exercise the directory endpoints can omit it. */
   radioLocalStore?: LocalRadioStore;
+  /** 【本地新增】死台健康层（data/station-health.json）：驱动 /api/radio/dead
+   *  标记列表与手动解除。Optional：缺席 = 死台接口返回空列表。 */
+  stationHealth?: StationHealthStore;
   database: BotDatabase;
   config: BotConfig;
   configPath: string;
@@ -198,6 +202,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
     "/api/radio",
     createRadioRouter(options.radioProvider, logger, options.config, {
       localStore: options.radioLocalStore,
+      stationHealth: options.stationHealth,
     }),
   );
   app.use("/api/player", createPlayerRouter(
