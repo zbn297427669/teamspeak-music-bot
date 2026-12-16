@@ -86,7 +86,16 @@ export function cleanupTempDir(dir: string): void {
   }
 }
 
-export function buildFfmpegArgs(url: string, seekSeconds: number): string[] {
+export function buildFfmpegArgs(
+  url: string,
+  seekSeconds: number,
+  /**
+   * 解析器给出的必带请求头（B站直播 CDN 校验 UA/Referer/buvid3，缺了 403）。
+   * 非空时**替代**按主机名套的默认头——直播 CDN 要的 Referer 是 live.bilibili.com，
+   * 与视频站的 www.bilibili.com 不同，默认头满足不了。
+   */
+  headers?: Record<string, string> | null,
+): string[] {
   const args: string[] = ["-nostats"];
   let httpHostname: string | null = null;
   try {
@@ -104,7 +113,13 @@ export function buildFfmpegArgs(url: string, seekSeconds: number): string[] {
     );
   const isNetease = isHttp && (url.includes("music.126.net") || url.includes("music.163.com"));
 
-  if (isBilibili) {
+  const explicit =
+    headers && Object.keys(headers).length > 0
+      ? `${Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n`
+      : null;
+  if (explicit) {
+    args.push("-headers", explicit);
+  } else if (isBilibili) {
     args.push(
       "-headers",
       `Referer: https://www.bilibili.com\r\nUser-Agent: ${BROWSER_UA}\r\n`,
@@ -219,6 +234,18 @@ export class AudioPlayer extends EventEmitter {
     this.streamProxy = proxy && normalizeProxyUrl(proxy) ? normalizeProxyUrl(proxy) : null;
   }
 
+  /**
+   * 【直播流】本路 ffmpeg 拉流要带的 HTTP 头（B站直播 CDN 校验 Referer/Cookie）。
+   *
+   * 与 streamProxy 同一套语义：由 BotInstance 在每次 `play()` 前按解析结果设好；
+   * 无头（普通点播/网络电台）必须传 null 清空，否则上一首直播的头会残留到下一首上。
+   * 单独走 setter 而不是 `play()` 形参，是为了保持 play() 既有 4 参签名不动
+   * （大量测试以精确参数断言 play 调用）。
+   */
+  setStreamHeaders(headers: Record<string, string> | null | undefined): void {
+    this.streamHeaders = headers && Object.keys(headers).length > 0 ? headers : null;
+  }
+
   /** 没配代理时返回 undefined，让 spawn 原样继承本进程环境。 */
   private ffmpegEnv(): NodeJS.ProcessEnv | undefined {
     if (!this.streamProxy) return undefined;
@@ -260,6 +287,8 @@ export class AudioPlayer extends EventEmitter {
   private frameLoopRunning = false;
   private nextFrameTime = 0;
   private currentUrl = "";
+  /** 当前流解析器给的必带请求头（B站直播等）。null = 按主机名套默认头。 */
+  private streamHeaders: Record<string, string> | null = null;
   private seekOffset = 0;
   private framesPlayed = 0;
   private sessionId = 0;
@@ -367,14 +396,14 @@ export class AudioPlayer extends EventEmitter {
       return;
     }
 
-    const args = buildFfmpegArgs(url, seekSeconds);
+    const args = buildFfmpegArgs(url, seekSeconds, this.streamHeaders);
 
     const ffmpegBin = getFfmpegCommand();
     this.ffmpeg = spawn(ffmpegBin, args, { stdio: ["ignore", "pipe", "pipe"], env: this.ffmpegEnv() });
     const child = this.ffmpeg;
     const diagnostics = collectFfmpegDiagnostics(child.stderr);
     this.ffmpegDiagnostics = diagnostics;
-    
+
     const currentPid = this.ffmpeg.pid;
     if (currentPid) {
       globalActivePids.add(currentPid);
@@ -1058,8 +1087,9 @@ export class AudioPlayer extends EventEmitter {
     // stale audio and lands the listener far behind "now". Reconnect instead,
     // which is what the upstream decoder does for this case.
     if (this.live && this.currentUrl) {
-      const url = this.currentUrl;
-      this.play(url, 0, 0, true);
+      // 直播重连：streamHeaders 字段在 play() 之前已由 BotInstance 设好并随
+      // 实例存活（B站直播 CDN 仍校验 UA/Referer/buvid3），这里直接 4 参重拨。
+      this.play(this.currentUrl, 0, 0, true);
       return;
     }
     this.pauseFrames = 0;

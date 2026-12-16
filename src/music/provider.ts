@@ -37,6 +37,65 @@ export interface SongUrlResult {
   url: string;
   /** 试听片段时长（秒）。VIP/免费曲为 undefined → 调用方回退完整 duration。 */
   trialDuration?: number;
+  /**
+   * 拉这条流必须携带的 HTTP 头（B站直播 CDN 缺 UA/Referer 会 403）。
+   * 播放器把它们拼进 ffmpeg `-headers`；缺省时播放器按主机名套默认头。
+   */
+  headers?: Record<string, string>;
+  /**
+   * 这条流必须直连拉取：即使配置了出站代理也不走（B站是国内源，
+   * 走代理会失败/变慢）。applyStreamProxy 见到 true 就清空子进程代理。
+   */
+  bypassProxy?: boolean;
+  /**
+   * 直播间未开播（B站双通道一致确认）。不是失败：不burn通用重试预算、
+   * 不计死台标记，调用方按「跳过」处理并给出「主播未开播」提示。
+   */
+  notLive?: boolean;
+  /**
+   * 解析已经硬失败且重试无意义（直播解析器自带双通道/风控轮换，
+   * 再烧一遍通用重试预算只是重复同一个失败）。url 为空但原因已知。
+   */
+  noRetry?: boolean;
+  /** 解析失败的原因（写日志用，不直接展示给用户）。 */
+  error?: string;
+  /**
+   * 本次解析来自 B站直播通道时的房间号。起播成功后据此异步同步
+   * 「标题 · UP名」显示名——绝不阻塞播放。
+   */
+  biliLiveRoomId?: string;
+}
+
+/**
+ * 直播台（直播间页 URL，而非静态流地址）的解析器。
+ *
+ * B站直播间 / YouTube 直播的「地址」是页面 URL，真正可播的流要现场解析
+ * （带签名的 URL 约 1 小时过期，断线重连必须重解析）。RadioProvider 在
+ * getSongUrl 里按 matches() 分派：命中 → resolve() 出流地址 + 请求头；
+ * 未命中 → 维持原来的「静态流地址直放」语义。目录电台的 URL 永远不匹配
+ * 任何解析器，路径不变。
+ */
+export interface LiveStationResolver {
+  /** 这个 URL 是否归本解析器管（按主机/路径形态判断，不发请求）。 */
+  matches(url: string): boolean;
+  /** 解析成可播流。永不 throw：失败看返回值的 error/noRetry/notLive。 */
+  resolve(url: string): Promise<LiveStreamResolution>;
+}
+
+/** LiveStationResolver.resolve 的结果。 */
+export interface LiveStreamResolution {
+  /** 可播流地址；解析失败时为空。 */
+  url?: string;
+  /** 拉流必须携带的请求头（CDN 校验 UA/Referer/Cookie）。 */
+  headers?: Record<string, string>;
+  /** 强制直连（国内源），播放器子进程不走代理。 */
+  bypassProxy?: boolean;
+  /** 未开播（不算失败、不计死台）。 */
+  notLive?: boolean;
+  /** B站直播间房间号：起播后触发名称同步。 */
+  biliLiveRoomId?: string;
+  /** 失败原因（日志用）。 */
+  error?: string;
 }
 
 /** NetEase upstream risk-control response code. */
@@ -71,6 +130,9 @@ export type PlayFailureCode =
   | "upstream_request_failed"
   /** The music service explicitly asked the user to complete verification. */
   | "provider_verification_required"
+  /** A live room that is simply not on air yet. Not a fault: it is skipped
+   *  and never counted towards dead-station marking. */
+  | "stream_not_live"
   /** 200 with no URL and nothing that explains why. */
   | "unknown";
 

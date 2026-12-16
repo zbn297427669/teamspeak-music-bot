@@ -14,6 +14,7 @@ import { RISK_CONTROL_CODE, RiskControlError, toPlayFailure } from "../music/pro
 import { PlayQueue, PlayMode, type QueuedSong } from "../audio/queue.js";
 import type { MusicProvider, Platform, PlayFailure, Song, SongUrlResult } from "../music/provider.js";
 import { musicRequestError } from "../music/request-error.js";
+import { biliDisplayName } from "../music/bilibili-live.js";
 import {
   parseCommand,
   canRunCommand,
@@ -204,6 +205,14 @@ export interface BotInstanceOptions {
     callbackPort: number;
     oauth?: SpotifyOAuth;
   }) => SpotifyController;
+  /**
+   * 【本地新增】B站直播解析器：起播成功后异步同步「标题 · UP名」显示名。
+   * 结构化类型（只取 fetchRoomInfo），所以测试可传假件、真实 BiliLiveResolver
+   * 直接可用；缺席 = 不做名称同步（保持原台名）。
+   */
+  biliLiveResolver?: {
+    fetchRoomInfo(roomId: string): Promise<{ title: string; anchorName: string } | null>;
+  };
 }
 
 export interface BotStatus {
@@ -255,7 +264,14 @@ function applyStreamProxy(
   player: Pick<AudioPlayer, "setStreamProxy">,
   song: QueuedSong,
   config?: { radioProxy?: string },
+  /** 解析器标记的「强制直连」（B站直播是国内源，走代理会失败/变慢）。 */
+  bypassProxy?: boolean,
 ): void {
+  // 国内直播源：即使它是 radio/live 台、即使配了代理，也强制直连。
+  if (bypassProxy) {
+    player.setStreamProxy?.(null);
+    return;
+  }
   const isRadio = song.live === true || song.platform === "radio";
   player.setStreamProxy?.(isRadio ? (config?.radioProxy || null) : null);
 }
@@ -359,6 +375,16 @@ export class BotInstance extends EventEmitter {
   private jellyfinReporter: JellyfinPlaybackReporter | null = null;
   /** Debounce handle for the live-queue snapshot writer (Feature 2, #119). */
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * 【本地新增】B站直播解析器（结构化，只取 fetchRoomInfo）。起播成功后异步把
+   * 直播间显示名同步成「标题 · UP名」；null = 不同步。见 BotInstanceOptions。
+   */
+  private biliLiveResolver: BotInstanceOptions["biliLiveResolver"] | null = null;
+  /**
+   * 【本地新增】最近一次直播放弃重连的原因，供死台健康层区分「未开播（不计）」与
+   * 「解析硬失败/直播已结束（计）」。每次起播重置为 null。
+   */
+  private liveGiveupReason: "not-live" | "resolve-failed" | null = null;
 
   constructor(options: BotInstanceOptions) {
     super();
@@ -377,6 +403,7 @@ export class BotInstance extends EventEmitter {
     this.config = options.config;
     this.logger = options.logger.child({ botId: this.id });
     this.avatarStore = options.avatarStore;
+    this.biliLiveResolver = options.biliLiveResolver ?? null;
 
     this.tsClient = new TS3Client(options.tsOptions, this.logger);
     this.openProtocol = new OpenProtocolManager({
@@ -1567,7 +1594,36 @@ export class BotInstance extends EventEmitter {
           );
         },
       });
-      if (!result?.url || isCancelled()) return false;
+      // 直播台的两种终态（解析器已耗尽其内部双通道/风控重试，通用预算不再重复）：
+      //  - notLive：未开播。不是失败——不计死台标记，提示后跳过（房间随时会复活）。
+      //  - noRetry：解析硬失败。给出原因后跳过（死台计数在健康层按失败处理）。
+      if (result?.notLive) {
+        this.logger.info({ songId: song.id, name: song.name }, "直播间未开播 — 跳过");
+        onFailure?.({
+          platform: song.platform,
+          songId: song.id,
+          code: "stream_not_live",
+          message: "主播未开播",
+        });
+        return false;
+      }
+      if (!result?.url) {
+        if (result?.noRetry) {
+          this.logger.warn(
+            { songId: song.id, name: song.name, reason: result.error },
+            "直播流解析失败 — 跳过",
+          );
+          onFailure?.({
+            platform: song.platform,
+            songId: song.id,
+            code: "unknown",
+            message: "直播流解析失败",
+            upstream: { reason: result.error },
+          });
+        }
+        return false;
+      }
+      if (isCancelled()) return false;
       // Stage 2: a `spotify:` sentinel URI means the go-librespot sidecar
       // serves the audio, NOT ffmpeg. Start the per-bot sidecar on demand; if
       // it can't run (disabled / non-Linux / binary missing) keep the Stage-1
@@ -1652,11 +1708,17 @@ export class BotInstance extends EventEmitter {
         // skips EOF detection, seeking and seek-style resume.
         const isLive = song.live === true || song.platform === "radio";
         this.effectiveDuration = isLive ? 0 : (result.trialDuration ?? song.duration);
-        applyStreamProxy(this.player, song, this.config);
+        // B站直播等国内源标记 bypassProxy：拉流子进程强制直连。
+        applyStreamProxy(this.player, song, this.config, result.bypassProxy);
+        // 直播 CDN 要求的请求头（UA/Referer/buvid3）随解析结果带给 ffmpeg；
+        // 每首起播前都先设/清一次，避免上一首直播的头残留到这首上。
+        this.player.setStreamHeaders?.(result.headers ?? null);
         this.player.play(result.url, 0, this.effectiveDuration, isLive);
       }
       song.url = result.url;
       this.currentStream = { song, url: result.url, quality: selectedQuality, isTrial: result.trialDuration !== undefined };
+      // B站直播：起播成功后异步同步「标题 · UP名」显示名（绝不阻塞播放）。
+      if (result.biliLiveRoomId) void this.syncBiliLiveStationName(song, result.biliLiveRoomId);
     } catch (err) {
       if (isCancelled()) return false;
       this.logger.error({ err, songId: song.id }, "Failed to resolve URL");
@@ -1698,6 +1760,25 @@ export class BotInstance extends EventEmitter {
     // the profile manager's generation checks discard superseded updates.
     void this.syncProfileToSong(song);
     return true;
+  }
+
+  /**
+   * 【本地新增】B站直播间名称同步：起播成功后拉房间当前标题 + UP主名，把队列
+   * 条目显示名更新为「标题 · UP名」。单边失败退化只用另一半，都失败保持原台名；
+   * 任何异常只记日志——绝不阻塞或影响播放（调用方是 fire-and-forget）。
+   */
+  private async syncBiliLiveStationName(song: QueuedSong, roomId: string): Promise<void> {
+    try {
+      const info = await this.biliLiveResolver?.fetchRoomInfo(roomId);
+      if (!info) return;
+      const display = biliDisplayName(info, song.name);
+      if (!display || display === song.name) return;
+      if (this.queue.current() !== song) return; // 已被切走：不改旧条目的名字
+      song.name = display;
+      this.emit("stateChange");
+    } catch (err) {
+      this.logger.warn({ err, roomId, songId: song.id }, "B站直播间名称同步失败 — 保持原名");
+    }
   }
 
   private static readonly RESUMABLE_PLATFORMS: ReadonlySet<Platform> = new Set(["bilibili", "netease", "qq", "kugou"]);
@@ -1824,6 +1905,7 @@ export class BotInstance extends EventEmitter {
           song.url = result.url;
           if (playback) playback.url = result.url;
           applyStreamProxy(this.player, song, this.config);
+          this.player.setStreamHeaders?.(null);
           this.player.play(result.url, position, duration);
           state.session = this.player.getPlaybackSessionId();
           if (state.pauseRequested) this.player.pause();
@@ -1915,14 +1997,38 @@ export class BotInstance extends EventEmitter {
       if (!isCurrent()) return cancelled();
 
       let url = (song.url ?? "").trim();
+      // 直播重连必须重解析：B站的流 URL 约 1 小时过期，YouTube 直播同理。
+      // 重解析同时带回新的请求头与直连标记；解析器给出的终态（未开播 / 硬失败）
+      // 立即放弃重连，不再烧预算。
+      let freshHeaders: Record<string, string> | undefined;
+      let freshBypass: boolean | undefined;
+      let gaveUpReason: "not-live" | "resolve-failed" | null = null;
       try {
         const fresh = await this.getProviderFor(song.platform).getSongUrl(song.id);
-        if (fresh?.url) url = fresh.url;
+        if (fresh?.notLive) {
+          // B站：主播下播 / 未开播（两通道一致确认）。不是失败，放弃重连。
+          gaveUpReason = "not-live";
+        } else if (fresh?.noRetry) {
+          // YouTube 直播已结束等硬终态：放弃重连（是否计死台由健康层判定）。
+          gaveUpReason = "resolve-failed";
+        } else if (fresh?.url) {
+          url = fresh.url;
+          freshHeaders = fresh.headers;
+          freshBypass = fresh.bypassProxy;
+        }
       } catch {
         // Keep the last known URL; the directory or mirror may be down while
         // the station itself is still streaming.
       }
       if (!isCurrent()) return cancelled();
+      if (gaveUpReason) {
+        this.logger.info(
+          { songId: song.id, name: song.name, reason: gaveUpReason },
+          "Live stream ended for good — stopping reconnect",
+        );
+        this.liveGiveupReason = gaveUpReason;
+        return false;
+      }
       if (!url) return false;
 
       state.attempts++;
@@ -1932,7 +2038,9 @@ export class BotInstance extends EventEmitter {
         "Live stream dropped — reconnecting",
       );
       this.effectiveDuration = 0;
-      applyStreamProxy(this.player, song, this.config);
+      applyStreamProxy(this.player, song, this.config, freshBypass);
+      // 重解析拿到新头就更新；解析失败沿用旧 URL 时保留旧头（同一首直播）。
+      if (freshHeaders) this.player.setStreamHeaders?.(freshHeaders);
       this.player.play(url, 0, 0, true);
       state.session = this.player.getPlaybackSessionId();
       if (state.pauseRequested) this.player.pause();

@@ -552,3 +552,48 @@ describe("resolveUrlWithRetry — reporting the cause", () => {
     expect(seen[0].error).toBeUndefined();
   });
 });
+
+// Live stations (B站直播 / YouTube 直播) can end in two terminal states that the
+// generic retry budget must NOT chew through: the resolver already exhausted its
+// own internal retries (dual-channel / buvid3 rotation), so re-asking just
+// repeats the same failure. `notLive` = 主播未开播 (not a failure, no dead-count);
+// `noRetry` = hard resolve failure (counted for dead-station marking).
+describe("resolveUrlWithRetry — live-station terminal states", () => {
+  it("returns notLive immediately without burning the retry budget", async () => {
+    const resolve = vi.fn(async (): Promise<SongUrlResult | null> => ({ url: "", notLive: true }));
+    const { sleep, delays } = recordingSleep();
+    const result = await resolveUrlWithRetry({ retries: 3, resolve, sleep, fallbacks: ["standard"] });
+    expect(result).toEqual({ url: "", notLive: true });
+    expect(resolve).toHaveBeenCalledTimes(1); // one attempt, no retries, no fallbacks
+    expect(delays).toEqual([]); // no backoff wait — terminal state returns at once
+  });
+
+  it("returns noRetry immediately without burning the retry budget", async () => {
+    const resolve = vi.fn(
+      async (): Promise<SongUrlResult | null> => ({ url: "", noRetry: true, error: "解析失败" }),
+    );
+    const { sleep, delays } = recordingSleep();
+    const result = await resolveUrlWithRetry({ retries: 3, resolve, sleep, fallbacks: ["standard"] });
+    expect(result).toEqual({ url: "", noRetry: true, error: "解析失败" });
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(delays).toEqual([]);
+  });
+
+  it("does not treat a plain empty-url result as terminal (still retries)", async () => {
+    // A normal provider returning { url: "" } with neither flag is the ordinary
+    // "no URL yet" case — the retry ladder must still run to exhaustion (null).
+    const resolve = vi.fn(async (): Promise<SongUrlResult | null> => ({ url: "" }));
+    const { sleep } = recordingSleep();
+    const result = await resolveUrlWithRetry({ retries: 1, resolve, sleep });
+    expect(result).toBeNull();
+    expect(resolve).toHaveBeenCalledTimes(2); // 1 + retries
+  });
+
+  it("a successful resolution short-circuits before the terminal check", async () => {
+    const resolve = vi.fn(async (): Promise<SongUrlResult | null> => ({ url: "https://cdn/s" }));
+    const { sleep } = recordingSleep();
+    const result = await resolveUrlWithRetry({ retries: 2, resolve, sleep });
+    expect(result).toEqual({ url: "https://cdn/s" });
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+});

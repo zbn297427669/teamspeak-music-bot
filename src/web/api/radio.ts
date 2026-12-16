@@ -18,10 +18,16 @@ import {
   type RadioStation,
 } from "../../music/radio.js";
 import {
+  DEFAULT_GROUP,
   parseM3u,
   type LocalRadioStore,
   type ParsedStation,
 } from "../../music/radio-local.js";
+import {
+  BILIBILI_LIVE_GROUP,
+  bilibiliRoomId,
+  bilibiliStationUrl,
+} from "../../music/bilibili-live.js";
 import { fetchStreamMetadata } from "../../music/radio-metadata.js";
 import { createProxiedFetch } from "../../net/proxy.js";
 import { isProviderEnabled, type BotConfig } from "../../data/config.js";
@@ -125,6 +131,35 @@ export interface NowPlayingResponse {
   /** True when the values above came from ICY rather than the station name. */
   fromStream: boolean;
   fetchedAt: string;
+}
+
+function safeHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 【本地新增】导入行归一化：B站直播间统一成规范地址 + 专属分组 + 默认名。
+ *
+ * 同一个房间可能被粘成 `live.bilibili.com/27519423?spm=…`、`m.live.bilibili.com/
+ * 27519423`、带 `blanc/` 前缀等形态；归一到 `https://live.bilibili.com/<id>` 保证
+ * stationuuid 稳定（重复导入只更新不重复添加）且播放侧解析器一定命中。其它台原样
+ * 返回。分组只在缺省（本地导入）时落到「B站直播」，显式 group-title 不动。
+ */
+function normalizeImportedStation(s: ParsedStation): ParsedStation {
+  const rid = bilibiliRoomId(s.url);
+  if (!rid) return s;
+  const isDefaultGroup = !s.group || s.group === DEFAULT_GROUP;
+  const nameIsHostOrEmpty = !s.name || s.name === safeHost(s.url);
+  return {
+    ...s,
+    url: bilibiliStationUrl(rid),
+    group: isDefaultGroup ? BILIBILI_LIVE_GROUP : s.group,
+    name: nameIsHostOrEmpty ? `B站直播间 ${rid}` : s.name,
+  };
 }
 
 export function createRadioRouter(
@@ -358,14 +393,22 @@ export function createRadioRouter(
       });
     }
 
-    if (parsedStations.length === 0) {
+    // 【本地新增】B站直播间归一化（规范地址 + 专属分组 + 默认名），在长度检查与
+    // dryRun/导入之前应用，预览与实际写入看到同一份数据。
+    const normalizedStations = parsedStations.map(normalizeImportedStation);
+    // 单个粘贴地址也归一化，供下面封面归属比较（B站直播 URL 会被改写）。
+    const normalizedSingleUrl = singleUrl ? normalizeImportedStation({
+      name: "", url: singleUrl, group: "", note: "",
+    }).url : singleUrl;
+
+    if (normalizedStations.length === 0) {
       res.status(422).json({
         error: "没有解析到可用的电台",
         skipped: parsed.skipped,
       });
       return;
     }
-    if (parsedStations.length > MAX_IMPORT_STATIONS) {
+    if (normalizedStations.length > MAX_IMPORT_STATIONS) {
       res.status(413).json({
         error: `一次最多导入 ${MAX_IMPORT_STATIONS} 个电台`,
       });
@@ -373,15 +416,16 @@ export function createRadioRouter(
     }
 
     // A group override from the request applies to anything the playlist did
-    // not label itself; it never rewrites explicit group-titles.
+    // not label itself; it never rewrites explicit group-titles. B站直播已带
+    // 专属分组，不被通用 group 覆盖。
     const rows = group
-      ? parsedStations.map((s) => (s.group === "本地导入" ? { ...s, group } : s))
-      : parsedStations;
+      ? normalizedStations.map((s) => (s.group === DEFAULT_GROUP ? { ...s, group } : s))
+      : normalizedStations;
 
     // A single-pasted URL with no `tvg-logo` gets the one supplied alongside
     // it. A playlist's own logos are left alone — those are per-station.
     const withCover = cover && !playlist.trim()
-      ? rows.map((s) => (s.url === singleUrl ? { ...s, cover } : s))
+      ? rows.map((s) => (s.url === normalizedSingleUrl ? { ...s, cover } : s))
       : rows;
 
     if (dryRun) {

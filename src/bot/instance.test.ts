@@ -2706,3 +2706,142 @@ describe("BotInstance — OpenProtocol & command routing", () => {
     expect(openProtocol.reset).toHaveBeenCalledTimes(1);
   });
 });
+
+// --- 直播台解析终态与 B站直播接线（本地新增） --------------------------------
+// resolveAndPlay 对直播解析三种结局的分派：notLive（未开播，跳过但不是失败）、
+// noRetry（解析硬失败，带原因跳过）、成功（headers/bypassProxy 送到播放器，
+// B站房间号触发起播后的名称同步）。全部用本文件既有的 .call(ctx) 风格。
+describe("resolveAndPlay — live-station terminal states & B站 wiring", () => {
+  const resolveAndPlayLive = BotInstance.prototype.resolveAndPlay as (
+    this: unknown,
+    song: any,
+    onFailure?: (failure: any) => void,
+  ) => Promise<boolean>;
+
+  function biliSong() {
+    return {
+      ...spotifySong(),
+      platform: "radio",
+      live: true,
+      url: "https://live.bilibili.com/27519423",
+    };
+  }
+
+  it("skips a not-live station as stream_not_live, never touching the player", async () => {
+    const player = makePlayer();
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({ getSongUrl: async () => ({ url: "", notLive: true }) });
+    const onFailure = vi.fn();
+
+    const ok = await resolveAndPlayLive.call(ctx, biliSong(), onFailure);
+
+    expect(ok).toBe(false);
+    expect(player.play).not.toHaveBeenCalled();
+    expect(onFailure).toHaveBeenCalledWith(
+      expect.objectContaining({ code: "stream_not_live", message: "主播未开播" }),
+    );
+  });
+
+  it("skips a hard resolve failure (noRetry) with the resolver's reason", async () => {
+    const player = makePlayer();
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({
+      getSongUrl: async () => ({ url: "", noRetry: true, error: "双通道都失败" }),
+    });
+    const onFailure = vi.fn();
+
+    const ok = await resolveAndPlayLive.call(ctx, biliSong(), onFailure);
+
+    expect(ok).toBe(false);
+    expect(player.play).not.toHaveBeenCalled();
+    expect(onFailure).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "直播流解析失败", upstream: { reason: "双通道都失败" } }),
+    );
+  });
+
+  it("a plain empty-url result is still an ordinary failure (not the live terminal path)", async () => {
+    const player = makePlayer();
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({ getSongUrl: async () => ({ url: "" }) });
+    const onFailure = vi.fn();
+
+    const ok = await resolveAndPlayLive.call(ctx, { ...biliSong(), platform: "netease", live: false }, onFailure);
+
+    expect(ok).toBe(false);
+    expect(player.play).not.toHaveBeenCalled();
+    // Ordinary no-URL failure message, not the live-specific one.
+    expect(onFailure).toHaveBeenCalledWith(
+      expect.not.objectContaining({ message: "直播流解析失败" }),
+    );
+  });
+
+  it("plays a resolved live stream with headers, direct-connection proxy bypass and name sync", async () => {
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const song = biliSong();
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({
+      getSongUrl: async () => ({
+        url: "https://cdn-bili.live/flv",
+        headers: { Referer: "https://live.bilibili.com/", Cookie: "buvid3=x" },
+        bypassProxy: true,
+        biliLiveRoomId: "27519423",
+      }),
+    });
+    ctx.queue.current.mockReturnValue(song);
+    ctx.biliLiveResolver = { fetchRoomInfo: vi.fn(async () => ({ title: "深夜电台", anchorName: "阿婆主" })) };
+    // 假 ctx 按字段拼装，私有方法不在其上——绑定真实原型方法（本文件既有约定）。
+    ctx.syncBiliLiveStationName = (BotInstance.prototype as any).syncBiliLiveStationName;
+
+    const ok = await resolveAndPlayLive.call(ctx, song);
+
+    expect(ok).toBe(true);
+    // B站是国内源：解析要求直连 → 播放器代理必须清空。
+    expect(player.setStreamProxy).toHaveBeenCalledWith(null);
+    // CDN 校验头随解析结果送到播放器。
+    expect(player.setStreamHeaders).toHaveBeenCalledWith({
+      Referer: "https://live.bilibili.com/",
+      Cookie: "buvid3=x",
+    });
+    // Live stream → duration 0 (endless), live flag true.
+    expect(player.play).toHaveBeenCalledWith("https://cdn-bili.live/flv", 0, 0, true);
+    // 起播后名称同步（fire-and-forget）：「标题 · UP名」写回条目。
+    await vi.waitFor(() => expect(song.name).toBe("深夜电台 · 阿婆主"));
+    expect(ctx.emit).toHaveBeenCalledWith("stateChange");
+  });
+
+  it("name sync keeps the original name when both lookups fail", async () => {
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const song = biliSong();
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({
+      getSongUrl: async () => ({
+        url: "https://cdn-bili.live/flv",
+        headers: { Referer: "https://live.bilibili.com/" },
+        bypassProxy: true,
+        biliLiveRoomId: "27519423",
+      }),
+    });
+    ctx.queue.current.mockReturnValue(song);
+    ctx.biliLiveResolver = { fetchRoomInfo: vi.fn(async () => null) };
+    ctx.syncBiliLiveStationName = (BotInstance.prototype as any).syncBiliLiveStationName;
+
+    const ok = await resolveAndPlayLive.call(ctx, song);
+
+    expect(ok).toBe(true);
+    await new Promise((r) => setImmediate(r));
+    expect(song.name).toBe("Song"); // 保持原台名，绝不阻塞播放
+  });
+
+  it("non-bilibili tracks clear any previous stream headers before play", async () => {
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "http://cdn/x.mp3" });
+    ctx.getProviderFor.mockReturnValue({ getSongUrl: async () => ({ url: "http://cdn/x.mp3" }) });
+
+    const ok = await resolveAndPlayLive.call(ctx, { ...spotifySong(), platform: "netease" });
+
+    expect(ok).toBe(true);
+    // 上一首直播的头必须清掉，否则残留到这首国内歌上。
+    expect(player.setStreamHeaders).toHaveBeenCalledWith(null);
+    expect(player.play).toHaveBeenCalledWith("http://cdn/x.mp3", 0, 200, false);
+  });
+});

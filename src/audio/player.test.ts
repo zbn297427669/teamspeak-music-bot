@@ -1409,3 +1409,110 @@ describe("AudioPlayer live (radio) mode", () => {
     }
   });
 });
+
+describe("buildFfmpegArgs explicit headers (B站直播 CDN)", () => {
+  it("explicit headers REPLACE the host-based bilibili defaults", () => {
+    // 直播 CDN 校验的 Referer 是 live.bilibili.com，与视频站默认头不同。
+    const args = buildFfmpegArgs("https://x.live-play.bilivideo.com/audio.m4s", 0, {
+      Referer: "https://live.bilibili.com/",
+      Cookie: "buvid3=abc123",
+    });
+    const h = getHeadersArg(args);
+    expect(h).toContain("Referer: https://live.bilibili.com/");
+    expect(h).toContain("Cookie: buvid3=abc123");
+    expect(h).not.toContain("https://www.bilibili.com");
+  });
+
+  it("null / empty headers fall back to the host-based defaults", () => {
+    const url = "https://x.bilivideo.com/audio.m4s";
+    for (const headers of [null, undefined, {}]) {
+      const h = getHeadersArg(buildFfmpegArgs(url, 0, headers));
+      expect(h).toContain("Referer: https://www.bilibili.com");
+    }
+  });
+
+  it("joins multiple headers with CRLF and terminates with CRLF", () => {
+    const args = buildFfmpegArgs("https://example.com/s", 0, { A: "1", B: "2" });
+    expect(getHeadersArg(args)).toBe("A: 1\r\nB: 2\r\n");
+  });
+});
+
+describe("AudioPlayer setStreamHeaders (live-stream header lifecycle)", () => {
+  function dummySpawn() {
+    return vi.spyOn(childProcess, "spawn").mockImplementation(() => {
+      const child = new (require("node:events").EventEmitter)() as any;
+      child.stdout = new (require("node:stream").PassThrough)();
+      child.stderr = new (require("node:stream").PassThrough)();
+      child.pid = undefined;
+      return child;
+    });
+  }
+
+  function lastSpawnArgs(spawnSpy: ReturnType<typeof vi.spyOn>): string[] {
+    const calls = spawnSpy.mock.calls;
+    return (calls[calls.length - 1][1] as string[]) ?? [];
+  }
+
+  const liveHeaders = { Referer: "https://live.bilibili.com/", Cookie: "buvid3=deadbeef" };
+
+  it("headers set before play() reach ffmpeg and override host defaults", () => {
+    const player = new AudioPlayer(silentLogger);
+    const spawnSpy = dummySpawn();
+    try {
+      player.setStreamHeaders(liveHeaders);
+      player.play("https://x.live-play.bilivideo.com/live.m4s", 0, 0, true);
+      const h = getHeadersArg(lastSpawnArgs(spawnSpy));
+      expect(h).toContain("Cookie: buvid3=deadbeef");
+      expect(h).not.toContain("https://www.bilibili.com");
+    } finally {
+      spawnSpy.mockRestore();
+      player.stop();
+    }
+  });
+
+  it("clearing headers (null) restores host-based defaults for the next track", () => {
+    const player = new AudioPlayer(silentLogger);
+    const spawnSpy = dummySpawn();
+    try {
+      player.setStreamHeaders(liveHeaders);
+      player.setStreamHeaders(null);
+      player.play("https://x.bilivideo.com/audio.m4s", 0, 100, false);
+      expect(getHeadersArg(lastSpawnArgs(spawnSpy))).toContain("Referer: https://www.bilibili.com");
+    } finally {
+      spawnSpy.mockRestore();
+      player.stop();
+    }
+  });
+
+  it("an empty-object header set is normalized to cleared (no -headers injected)", () => {
+    const player = new AudioPlayer(silentLogger);
+    const spawnSpy = dummySpawn();
+    try {
+      player.setStreamHeaders({});
+      player.play("https://example.com/s.mp3", 0, 100, false);
+      expect(lastSpawnArgs(spawnSpy)).not.toContain("-headers");
+    } finally {
+      spawnSpy.mockRestore();
+      player.stop();
+    }
+  });
+
+  it("the live redial after resume() keeps the headers of the current stream", async () => {
+    const player = new AudioPlayer(silentLogger);
+    const spawnSpy = dummySpawn();
+    try {
+      player.setStreamHeaders(liveHeaders);
+      player.play("https://x.live-play.bilivideo.com/live.m4s", 0, 0, true);
+      const beforeRedial = spawnSpy.mock.calls.length;
+      player.pause();
+      player.resume(); // live redial must reuse the same auth headers
+      expect(spawnSpy.mock.calls.length).toBeGreaterThan(beforeRedial);
+      const h = getHeadersArg(lastSpawnArgs(spawnSpy));
+      expect(h).toContain("Referer: https://live.bilibili.com/");
+      expect(h).toContain("Cookie: buvid3=deadbeef");
+    } finally {
+      spawnSpy.mockRestore();
+      player.stop();
+    }
+  });
+});

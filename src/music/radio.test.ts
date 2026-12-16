@@ -387,3 +387,117 @@ describe("RadioProvider with locally imported stations", () => {
     expect(songs.every((s) => s.live === true)).toBe(true);
   });
 });
+
+// 直播台（B站直播间 / YouTube 直播）：本地台 url 是页面地址，真正的流要现场解析。
+// RadioProvider.getSongUrl 在返回静态流地址前，先让 liveResolvers 逐个 matches/resolve。
+describe("RadioProvider live-station resolution dispatch", () => {
+  function biliSource(rows: Array<{ id: string; name: string; url: string; group?: string }>) {
+    const stations = rows.map((r) => ({
+      stationuuid: r.id,
+      name: r.name,
+      url: r.url,
+      url_resolved: r.url,
+      homepage: "",
+      favicon: "",
+      tags: "",
+      country: "",
+      countrycode: "",
+      state: "",
+      language: "",
+      codec: "",
+      bitrate: 0,
+      votes: 0,
+      group: r.group ?? "B站直播",
+      local: true as const,
+    }));
+    return {
+      list: () => stations,
+      find: (id: string) => stations.find((s) => s.stationuuid === id) ?? null,
+    };
+  }
+
+  function fakeResolver(over: Partial<import("./provider.js").LiveStationResolver> = {}) {
+    return {
+      matches: vi.fn((url: string) => url.includes("live.bilibili.com")),
+      resolve: vi.fn(async () => ({ url: "https://stream.example/live.flv" })),
+      ...over,
+    } as import("./provider.js").LiveStationResolver;
+  }
+
+  it("resolves a matching live station through the resolver, carrying headers/proxy/room", async () => {
+    const fetchImpl = vi.fn();
+    const resolver = fakeResolver({
+      resolve: vi.fn(async () => ({
+        url: "https://a1.live-play.example/audio.m4s",
+        headers: { Cookie: "buvid3=x", Referer: "https://live.bilibili.com/" },
+        bypassProxy: true,
+        biliLiveRoomId: "27519423",
+      })),
+    });
+    const p = new RadioProvider({
+      logger,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      localStations: biliSource([{ id: "bili-1", name: "B站直播间 27519423", url: "https://live.bilibili.com/27519423" }]),
+      liveResolvers: [resolver],
+    });
+    expect(await p.getSongUrl("bili-1")).toEqual({
+      url: "https://a1.live-play.example/audio.m4s",
+      headers: { Cookie: "buvid3=x", Referer: "https://live.bilibili.com/" },
+      bypassProxy: true,
+      biliLiveRoomId: "27519423",
+    });
+    expect(resolver.matches).toHaveBeenCalledWith("https://live.bilibili.com/27519423");
+    expect(resolver.resolve).toHaveBeenCalledWith("https://live.bilibili.com/27519423");
+    expect(fetchImpl).not.toHaveBeenCalled(); // directory never touched for a live station
+  });
+
+  it("propagates notLive as a terminal, non-failure result", async () => {
+    const p = new RadioProvider({
+      logger,
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+      localStations: biliSource([{ id: "bili-1", name: "台", url: "https://live.bilibili.com/1" }]),
+      liveResolvers: [fakeResolver({ resolve: vi.fn(async () => ({ notLive: true })) })],
+    });
+    expect(await p.getSongUrl("bili-1")).toEqual({ url: "", notLive: true });
+  });
+
+  it("propagates a resolve failure as noRetry with the resolver's error", async () => {
+    const p = new RadioProvider({
+      logger,
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+      localStations: biliSource([{ id: "bili-1", name: "台", url: "https://live.bilibili.com/1" }]),
+      liveResolvers: [fakeResolver({ resolve: vi.fn(async () => ({ error: "双通道都失败" })) })],
+    });
+    expect(await p.getSongUrl("bili-1")).toEqual({ url: "", noRetry: true, error: "双通道都失败" });
+  });
+
+  it("skips non-matching resolvers and returns the raw stream URL", async () => {
+    const resolver = fakeResolver({ matches: vi.fn(() => false) });
+    const p = new RadioProvider({
+      logger,
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+      localStations: biliSource([{ id: "dir-1", name: "普通台", url: "http://radio.example/s" }]),
+      liveResolvers: [resolver],
+    });
+    expect(await p.getSongUrl("dir-1")).toEqual({ url: "http://radio.example/s" });
+    expect(resolver.resolve).not.toHaveBeenCalled();
+  });
+
+  it("omits absent optional fields rather than emitting undefined keys", async () => {
+    const p = new RadioProvider({
+      logger,
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+      localStations: biliSource([{ id: "bili-1", name: "台", url: "https://live.bilibili.com/1" }]),
+      liveResolvers: [fakeResolver({ resolve: vi.fn(async () => ({ url: "https://s/live" })) })],
+    });
+    const result = await p.getSongUrl("bili-1");
+    expect(result).toEqual({ url: "https://s/live" });
+    expect(Object.keys(result ?? {})).toEqual(["url"]);
+  });
+
+  it("a provider without liveResolvers behaves exactly as before", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse([station()]));
+    const p = new RadioProvider({ logger, fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(await p.getSongUrl("uuid-1")).toEqual({ url: "http://cdn.example.com/stream" });
+  });
+});

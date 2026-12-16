@@ -14,6 +14,7 @@ import { KugouProvider } from "./music/kugou.js";
 import { JellyfinProvider } from "./music/jellyfin.js";
 import { RadioProvider } from "./music/radio.js";
 import { LocalRadioStore } from "./music/radio-local.js";
+import { BiliLiveResolver } from "./music/bilibili-live.js";
 import { SpotifyProvider } from "./music/spotify/provider.js";
 import { SpotifyOAuth, createFileOAuthTokenStore } from "./music/spotify/spotify-oauth.js";
 import { createCookieStore } from "./music/auth.js";
@@ -121,12 +122,21 @@ async function main() {
   // (M3U/URL) come from a JSON file next to config.json so they survive
   // restarts and container rebuilds with the rest of the persisted data.
   const radioLocalStore = new LocalRadioStore(LOCAL_RADIO_PATH, logger);
+  // 【本地新增】B站直播间解析器：主通道纯音频 API + yt-dlp 兜底，强制直连
+  // （国内源）。buvid3 持久化在数据目录（.gitignore 已排除 /data/），绝不写
+  // 真实账号信息。同一个实例既给 RadioProvider 解析流地址，也给 BotInstance
+  // 做起播后的「标题 · UP名」名称同步。
+  const biliLiveResolver = new BiliLiveResolver({
+    logger,
+    buvid3Path: path.join(DATA_DIR, "bilibili-buvid3.txt"),
+  });
   // 【本地】radioProxy 只作用电台这一路（目录、探测、ICY、ffmpeg 拉流），
-  // 空串就是直连；国内音源不受影响。
+  // 空串就是直连；国内音源不受影响。B站直播解析器自带强制直连，不受此代理影响。
   const radioProvider = new RadioProvider({
     logger,
     localStations: radioLocalStore,
     proxy: config.radioProxy,
+    liveResolvers: [biliLiveResolver],
   });
 
   // Restore the persisted per-provider audio quality (#125) onto the shared,
@@ -172,7 +182,8 @@ async function main() {
     SPOTIFY_DATA_DIR,
     spotifyOAuth,
     jellyfinProvider,
-    radioProvider
+    radioProvider,
+    biliLiveResolver
   );
   await botManager.loadSavedBots();
 

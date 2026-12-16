@@ -83,6 +83,8 @@ export class BotManager extends EventEmitter {
   private spotifyProvider: MusicProvider;
   private jellyfinProvider: MusicProvider;
   private radioProvider: MusicProvider;
+  /** 【本地新增】B站直播解析器（名称同步）；透传给每个 BotInstance。 */
+  private biliLiveResolver: BotInstanceOptions["biliLiveResolver"] | undefined;
   private spotifyDataDir: string;
   private readonly spotifyOAuth?: SpotifyOAuth;
   private database: BotDatabase;
@@ -108,7 +110,9 @@ export class BotManager extends EventEmitter {
     spotifyDataDir?: string,
     spotifyOAuth?: SpotifyOAuth,
     jellyfinProvider?: MusicProvider,
-    radioProvider?: MusicProvider
+    radioProvider?: MusicProvider,
+    /** 【本地新增】B站直播解析器（名称同步用）；透传给每个 BotInstance。 */
+    biliLiveResolver?: BotInstanceOptions["biliLiveResolver"],
   ) {
     super();
     this.neteaseProvider = neteaseProvider;
@@ -120,6 +124,7 @@ export class BotManager extends EventEmitter {
     this.spotifyProvider = spotifyProvider ?? neteaseProvider;
     this.jellyfinProvider = jellyfinProvider ?? neteaseProvider;
     this.radioProvider = radioProvider ?? neteaseProvider;
+    this.biliLiveResolver = biliLiveResolver;
     this.spotifyDataDir = spotifyDataDir ?? path.join(process.cwd(), "data", "spotify");
     this.spotifyOAuth = spotifyOAuth;
     // Let the local provider see which uploads are still referenced by any
@@ -170,6 +175,7 @@ export class BotManager extends EventEmitter {
       managedVoiceClients: this.managedVoiceClients,
       spotifyDataDir: this.spotifyDataDir,
       spotifyOAuth: this.spotifyOAuth,
+      biliLiveResolver: this.biliLiveResolver,
     });
 
     this.bots.set(id, bot);
@@ -316,6 +322,7 @@ export class BotManager extends EventEmitter {
         managedVoiceClients: this.managedVoiceClients,
         spotifyDataDir: this.spotifyDataDir,
         spotifyOAuth: this.spotifyOAuth,
+        biliLiveResolver: this.biliLiveResolver,
       });
       this.bots.set(id, bot);
       this.emit("botInstance", bot);
@@ -376,6 +383,7 @@ export class BotManager extends EventEmitter {
         managedVoiceClients: this.managedVoiceClients,
         spotifyDataDir: this.spotifyDataDir,
         spotifyOAuth: this.spotifyOAuth,
+        biliLiveResolver: this.biliLiveResolver,
       });
 
       this.bots.set(saved.id, bot);

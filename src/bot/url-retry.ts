@@ -180,6 +180,10 @@ export async function resolveUrlWithRetry(
     }
     if (opts.isCancelled?.()) return null;
     if (result?.url) return result;
+    // 直播台的两种终态：未开播（notLive）与解析硬失败（noRetry）。两者都由
+    // 解析器自行耗尽了内部重试（双通道 / 风控轮换），再烧一遍通用重试预算只是
+    // 重复同一个失败——直接把终态交还给调用方处置。
+    if (result && (result.notLive || result.noRetry)) return result;
     riskControlled = error instanceof RiskControlError;
     lastError = error;
     lastQuality = step.quality;

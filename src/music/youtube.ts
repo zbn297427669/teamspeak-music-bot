@@ -20,8 +20,9 @@ const execFileAsync = promisify(execFile);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-/** Resolve the yt-dlp binary path. Checks the project bin/ dir first, then PATH. */
-function findYtDlp(): string {
+/** Resolve the yt-dlp binary path. Checks the project bin/ dir first, then PATH.
+ *  Exported: the B站直播兜底通道（bilibili-live.ts）复用同一套 bin/ → PATH 约定。 */
+export function findYtDlp(): string {
   const exe = process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
   const candidates = [
     join(__dirname, "..", "..", "bin", exe),

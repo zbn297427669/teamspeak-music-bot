@@ -15,6 +15,7 @@
 import type {
   Album,
   AuthStatus,
+  LiveStationResolver,
   LyricLine,
   MusicProvider,
   Playlist,
@@ -238,6 +239,14 @@ export interface RadioProviderOptions {
    *  consulted, so a local station keeps playing even when Radio Browser is
    *  unreachable. */
   localStations?: LocalStationSource;
+  /**
+   * 【本地新增】直播台解析器（B站直播间 / YouTube 直播）。
+   *
+   * 这类台的「地址」是直播间页 URL 而非静态流，getSongUrl 按 matches() 分派给
+   * 解析器现取流地址 + 请求头。目录电台 / 普通直链台的 URL 不匹配任何解析器，
+   * 维持原语义。空 = 全部按静态流直放。
+   */
+  liveResolvers?: LiveStationResolver[];
 }
 
 export class RadioProvider implements MusicProvider {
@@ -249,6 +258,8 @@ export class RadioProvider implements MusicProvider {
   /** 【本地】规范化后的出站代理；空串 = 直连。 */
   readonly proxy: string;
   private readonly localStations: LocalStationSource | null;
+  /** 【本地】直播台解析器（B站直播 / YouTube 直播），按顺序匹配。 */
+  private readonly liveResolvers: LiveStationResolver[];
   private readonly cache = new Map<string, { at: number; value: unknown }>();
   private quality = "best";
 
@@ -263,6 +274,7 @@ export class RadioProvider implements MusicProvider {
     this.fetchImpl = options.fetchImpl
       ?? (this.proxy ? createProxiedFetch(this.proxy) : globalThis.fetch);
     this.localStations = options.localStations ?? null;
+    this.liveResolvers = options.liveResolvers ?? [];
   }
 
   // ─── Directory HTTP ─────────────────────────────────────────────────────
@@ -447,7 +459,29 @@ export class RadioProvider implements MusicProvider {
   async getSongUrl(songId: string): Promise<SongUrlResult | null> {
     const station = await this.getStation(songId);
     if (!station) return null;
-    return { url: stationStreamUrl(station) };
+    const url = stationStreamUrl(station);
+    // 直播台（B站直播间 / YouTube 直播）：地址是页面 URL，真正的流要现场解析。
+    // 目录电台与普通直链台不匹配任何解析器，走下面的原语义。
+    for (const resolver of this.liveResolvers) {
+      if (!resolver.matches(url)) continue;
+      const res = await resolver.resolve(url);
+      this.logger.debug(
+        { stationId: songId, resolved: !!res.url, notLive: res.notLive, error: res.error },
+        "Live station resolution",
+      );
+      if (res.url) {
+        return {
+          url: res.url,
+          ...(res.headers ? { headers: res.headers } : {}),
+          ...(res.bypassProxy ? { bypassProxy: true } : {}),
+          ...(res.biliLiveRoomId ? { biliLiveRoomId: res.biliLiveRoomId } : {}),
+        };
+      }
+      if (res.notLive) return { url: "", notLive: true };
+      // 双通道都失败：noRetry——解析器已耗尽其内部重试，通用预算不再重复。
+      return { url: "", noRetry: true, error: res.error };
+    }
+    return { url };
   }
 
   async getSongDetail(songId: string): Promise<Song | null> {
