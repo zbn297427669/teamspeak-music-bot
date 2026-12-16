@@ -28,6 +28,7 @@ import {
   bilibiliRoomId,
   bilibiliStationUrl,
 } from "../../music/bilibili-live.js";
+import { YOUTUBE_LIVE_GROUP, isYouTubeLiveUrl } from "../../music/youtube.js";
 import { fetchStreamMetadata } from "../../music/radio-metadata.js";
 import { createProxiedFetch } from "../../net/proxy.js";
 import { isProviderEnabled, type BotConfig } from "../../data/config.js";
@@ -142,24 +143,76 @@ function safeHost(url: string): string {
 }
 
 /**
- * 【本地新增】导入行归一化：B站直播间统一成规范地址 + 专属分组 + 默认名。
+ * 【本地新增】导入行归一化：直播源统一成规范地址 + 专属分组 + 默认名。
  *
- * 同一个房间可能被粘成 `live.bilibili.com/27519423?spm=…`、`m.live.bilibili.com/
- * 27519423`、带 `blanc/` 前缀等形态；归一到 `https://live.bilibili.com/<id>` 保证
- * stationuuid 稳定（重复导入只更新不重复添加）且播放侧解析器一定命中。其它台原样
- * 返回。分组只在缺省（本地导入）时落到「B站直播」，显式 group-title 不动。
+ * B站直播间：同一个房间可能被粘成 `live.bilibili.com/27519423?spm=…`、
+ * `m.live.bilibili.com/27519423`、带 `blanc/` 前缀等形态；归一到
+ * `https://live.bilibili.com/<id>` 保证 stationuuid 稳定（重复导入只更新不重复
+ * 添加）且播放侧解析器一定命中。
+ *
+ * YouTube 直播：能取出 11 位视频 ID 的（watch?v= / youtu.be/ / embed/ / shorts/ /
+ * live/）归一到 `https://www.youtube.com/watch?v=<id>`——youtu.be 短链与长链因此
+ * 落同一个 stationuuid；频道页（/@handle/live 等）没有视频 ID，地址原样保留。
+ *
+ * 分组只在缺省（本地导入）时落到专属分组（「B站直播」/「YouTube直播」），显式
+ * group-title 不动。其它台原样返回。
  */
 function normalizeImportedStation(s: ParsedStation): ParsedStation {
   const rid = bilibiliRoomId(s.url);
-  if (!rid) return s;
-  const isDefaultGroup = !s.group || s.group === DEFAULT_GROUP;
-  const nameIsHostOrEmpty = !s.name || s.name === safeHost(s.url);
-  return {
-    ...s,
-    url: bilibiliStationUrl(rid),
-    group: isDefaultGroup ? BILIBILI_LIVE_GROUP : s.group,
-    name: nameIsHostOrEmpty ? `B站直播间 ${rid}` : s.name,
-  };
+  if (rid) {
+    const isDefaultGroup = !s.group || s.group === DEFAULT_GROUP;
+    const nameIsHostOrEmpty = !s.name || s.name === safeHost(s.url);
+    return {
+      ...s,
+      url: bilibiliStationUrl(rid),
+      group: isDefaultGroup ? BILIBILI_LIVE_GROUP : s.group,
+      name: nameIsHostOrEmpty ? `B站直播间 ${rid}` : s.name,
+    };
+  }
+  if (isYouTubeLiveUrl(s.url)) {
+    const canonical = youTubeCanonicalUrl(s.url);
+    const isDefaultGroup = !s.group || s.group === DEFAULT_GROUP;
+    const label = youTubeLabel(canonical);
+    const nameIsHostOrEmpty = !s.name || s.name === safeHost(s.url);
+    return {
+      ...s,
+      url: canonical,
+      group: isDefaultGroup ? YOUTUBE_LIVE_GROUP : s.group,
+      name: nameIsHostOrEmpty ? `YouTube直播 ${label}`.trim() : s.name,
+    };
+  }
+  return s;
+}
+
+/** YouTube 视频 ID：11 位 base64url 字符（YouTube ID 的固定形态）。 */
+const YT_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+/** 从 YouTube 页 URL 里尽力取出视频 ID / 频道 handle（默认名用）。 */
+function youTubeLabel(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const host = u.hostname.toLowerCase();
+    const v = u.searchParams.get("v");
+    if (v && YT_VIDEO_ID_RE.test(v)) return v;
+    const seg = (u.pathname || "").split("/").filter(Boolean);
+    if (host === "youtu.be" && seg[0] && YT_VIDEO_ID_RE.test(seg[0])) return seg[0];
+    const lead = (seg[0] ?? "").toLowerCase();
+    if (["embed", "shorts", "v", "live"].includes(lead) && seg[1] && YT_VIDEO_ID_RE.test(seg[1])) {
+      return seg[1];
+    }
+    if (lead.startsWith("@")) return seg[0];
+    if (["channel", "c", "user"].includes(lead) && seg[1]) return seg[1];
+  } catch {
+    // 非法 URL 交给上层按原样处理。
+  }
+  return "";
+}
+
+/** 能取出视频 ID 就归一到 watch?v=<id>（短链/长链落同一个 stationuuid）；否则原样。 */
+function youTubeCanonicalUrl(raw: string): string {
+  const label = youTubeLabel(raw);
+  if (YT_VIDEO_ID_RE.test(label)) return `https://www.youtube.com/watch?v=${label}`;
+  return raw.trim();
 }
 
 export function createRadioRouter(

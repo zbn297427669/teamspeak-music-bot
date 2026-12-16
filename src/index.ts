@@ -15,6 +15,7 @@ import { JellyfinProvider } from "./music/jellyfin.js";
 import { RadioProvider } from "./music/radio.js";
 import { LocalRadioStore } from "./music/radio-local.js";
 import { BiliLiveResolver } from "./music/bilibili-live.js";
+import { YouTubeLiveResolver } from "./music/youtube.js";
 import { SpotifyProvider } from "./music/spotify/provider.js";
 import { SpotifyOAuth, createFileOAuthTokenStore } from "./music/spotify/spotify-oauth.js";
 import { createCookieStore } from "./music/auth.js";
@@ -130,13 +131,20 @@ async function main() {
     logger,
     buvid3Path: path.join(DATA_DIR, "bilibili-buvid3.txt"),
   });
+  // 【本地新增】YouTube 直播解析器：yt-dlp 单通道，必须走代理（境内直连不可达）。
+  // 解析子进程用 config.radioProxy（yt-dlp 原生认 HTTP(S)_PROXY），拉流复用电台台
+  // 的同一代理（applyStreamProxy 对 radio/live 台自动挂 radioProxy），两路一致。
+  const ytLiveResolver = new YouTubeLiveResolver({
+    logger,
+    proxy: config.radioProxy,
+  });
   // 【本地】radioProxy 只作用电台这一路（目录、探测、ICY、ffmpeg 拉流），
   // 空串就是直连；国内音源不受影响。B站直播解析器自带强制直连，不受此代理影响。
   const radioProvider = new RadioProvider({
     logger,
     localStations: radioLocalStore,
     proxy: config.radioProxy,
-    liveResolvers: [biliLiveResolver],
+    liveResolvers: [biliLiveResolver, ytLiveResolver],
   });
 
   // Restore the persisted per-provider audio quality (#125) onto the shared,
