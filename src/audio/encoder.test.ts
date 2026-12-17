@@ -3,7 +3,39 @@ import {
   createOpusEncoder,
   DEFAULT_OPUS_BITRATE,
   DEFAULT_OPUS_COMPLEXITY,
+  MAX_TS_VOICE_BITRATE,
+  PCM_FRAME_BYTES,
 } from "./encoder.js";
+
+/**
+ * TeamSpeak voice packet payload cap (@honeybbq/teamspeak MAX_VOICE_FRAME_SIZE).
+ * The SDK throws on larger frames — a dropped 20ms frame is audible stutter.
+ */
+const TS_VOICE_FRAME_LIMIT = 484;
+
+/** Deterministic loud, spectrally dense stereo PCM (the VBR worst case shape). */
+function denseTestPcm(frames: number): Buffer {
+  const buf = Buffer.alloc(frames * PCM_FRAME_BYTES);
+  const sampleRate = 48000;
+  let i = 0;
+  for (let f = 0; f < frames; f++) {
+    for (let s = 0; s < PCM_FRAME_BYTES / 4; s++, i++) {
+      const t = i / sampleRate;
+      // Dense chord + harmonics, full scale — maximally hard to compress.
+      const v =
+        0.5 *
+        (Math.sin(2 * Math.PI * 220 * t) +
+          Math.sin(2 * Math.PI * 277 * t) +
+          Math.sin(2 * Math.PI * 330 * t) +
+          0.5 * Math.sin(2 * Math.PI * 440 * t) +
+          0.5 * Math.sin(2 * Math.PI * 554 * t));
+      const sample = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+      buf.writeInt16LE(sample, f * PCM_FRAME_BYTES + s * 4);
+      buf.writeInt16LE(sample, f * PCM_FRAME_BYTES + s * 4 + 2);
+    }
+  }
+  return buf;
+}
 
 describe("OpusEncoder", () => {
   const savedEnv = { ...process.env };
@@ -64,5 +96,38 @@ describe("OpusEncoder", () => {
     expect(() => createOpusEncoder()).not.toThrow();
     process.env.TSMB_OPUS_COMPLEXITY = "-3";
     expect(() => createOpusEncoder()).not.toThrow();
+  });
+
+  // Regression guard for the 2026-12-17 B站直播卡顿 incident: VBR 192kbps
+  // produced frames up to ~956 bytes on dense music, and every frame over the
+  // SDK's 484-byte cap threw in sendVoice and was dropped (~200 drops/min).
+  // The encoder is now CBR, which pads every 20ms frame to a fixed size.
+  it("keeps every frame of dense audio within the TeamSpeak 484-byte cap (CBR)", () => {
+    delete process.env.TSMB_OPUS_BITRATE;
+    const encoder = createOpusEncoder();
+    const pcm = denseTestPcm(200); // 4 seconds of adversarial dense content
+    for (let off = 0; off + PCM_FRAME_BYTES <= pcm.length; off += PCM_FRAME_BYTES) {
+      const frame = encoder.encode(pcm.subarray(off, off + PCM_FRAME_BYTES));
+      expect(frame.length).toBeLessThanOrEqual(TS_VOICE_FRAME_LIMIT);
+    }
+  });
+
+  it("CBR frames are exactly the bitrate-proportional size (no VBR overshoot)", () => {
+    delete process.env.TSMB_OPUS_BITRATE;
+    const encoder = createOpusEncoder();
+    // 192kbps CBR at 20ms = exactly 480 bytes per frame, silence or dense alike.
+    const silence = Buffer.alloc(PCM_FRAME_BYTES, 0);
+    const dense = denseTestPcm(1).subarray(0, PCM_FRAME_BYTES);
+    expect(encoder.encode(silence).length).toBe(480);
+    expect(encoder.encode(dense).length).toBe(480);
+  });
+
+  it("clamps TSMB_OPUS_BITRATE above the TeamSpeak cap instead of throwing", () => {
+    process.env.TSMB_OPUS_BITRATE = "256000";
+    const encoder = createOpusEncoder();
+    expect(encoder.getBitrate()).toBe(MAX_TS_VOICE_BITRATE);
+    // At the clamp boundary CBR frames are exactly 484 bytes — still deliverable.
+    const frame = encoder.encode(denseTestPcm(1).subarray(0, PCM_FRAME_BYTES));
+    expect(frame.length).toBeLessThanOrEqual(TS_VOICE_FRAME_LIMIT);
   });
 });
