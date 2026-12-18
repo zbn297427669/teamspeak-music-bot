@@ -952,7 +952,7 @@ describe("bot router /settings jellyfin block + enabledProviders", () => {
       hasApiKey: false,
     });
     // Default: online sources on, jellyfin opt-in (not listed).
-    expect(res.body.enabledProviders).toEqual(["netease", "qq", "bilibili", "youtube", "kugou"]);
+    expect(res.body.enabledProviders).toEqual(["netease", "qq", "bilibili", "youtube", "ytmusic", "kugou"]);
   });
 
   it("POST /settings merges jellyfin, keeps stored secrets on blank, hot-configures", async () => {

@@ -2,6 +2,7 @@ import express, { Router, type Request, type Response } from "express";
 import type { MusicProvider, Song, Album, SearchResult } from "../../music/provider.js";
 import { musicRequestError } from "../../music/request-error.js";
 import { YouTubeProvider } from "../../music/youtube.js";
+import { YtmusicProvider } from "../../music/ytmusic.js";
 import type { Logger } from "../../logger.js";
 import { isProviderEnabled, defaultPlatform, saveConfig, type BotConfig } from "../../data/config.js";
 import type { BotDatabase } from "../../data/database.js";
@@ -82,6 +83,10 @@ export function createMusicRouter(
 ): Router {
   const router = Router();
   const youtubeProvider: MusicProvider = new YouTubeProvider();
+  // 【本地新增】YouTube Music 源（搜索走 music.youtube.com，播放复用 YouTube
+  // 解析）——与 youtubeProvider 一样在路由内无参构造，代理/cookie 走
+  // ytdlp.ts 的模块级注入（configureYouTubeSource）。
+  const ytmusicProvider: MusicProvider = new YtmusicProvider();
 
   function isLocalAudioEnabled(): boolean {
     return config?.localAudioEnabled !== false;
@@ -90,6 +95,7 @@ export function createMusicRouter(
   function getProvider(platform?: string): MusicProvider {
     if (platform === "bilibili") return bilibiliProvider;
     if (platform === "youtube") return youtubeProvider;
+    if (platform === "ytmusic") return ytmusicProvider;
     if (platform === "local" && localProvider) return localProvider;
     if (platform === "kugou" && kugouProvider) return kugouProvider;
     if (platform === "spotify" && spotifyProvider) return spotifyProvider;
@@ -232,13 +238,17 @@ export function createMusicRouter(
       const kProvider = kugouProvider
         ? resolveProviderForRequest(req, "kugou", kugouProvider, scope)
         : kugouProvider;
-      const [jellyfinResult, neteaseResult, qqResult, bilibiliResult, localResult, kugouResult] = await Promise.allSettled([
+      // 【本地新增】ytmusic 参与统一搜索（enabledProviders 门控同上）。
+      // YouTube 本身维持原状不进 /search/all；YTM 无个人账号概念，直接用
+      // 共享实例（与 localProvider 同款处理）。
+      const [jellyfinResult, neteaseResult, qqResult, bilibiliResult, localResult, kugouResult, ytmusicResult] = await Promise.allSettled([
         jellyfinProvider && enabled("jellyfin") ? jellyfinProvider.search(q as string, parsedLimit) : Promise.resolve(none),
         enabled("netease") ? nProvider.search(q as string, parsedLimit) : Promise.resolve(none),
         enabled("qq") ? qProvider.search(q as string, parsedLimit) : Promise.resolve(none),
         enabled("bilibili") ? bProvider.search(q as string, parsedLimit) : Promise.resolve(none),
         localProvider && isLocalAudioEnabled() ? localProvider.search(q as string, parsedLimit) : Promise.resolve(none),
         kProvider && enabled("kugou") ? kProvider.search(q as string, parsedLimit) : Promise.resolve(none),
+        enabled("ytmusic") ? ytmusicProvider.search(q as string, parsedLimit) : Promise.resolve(none),
       ]);
 
       const songs = [
@@ -248,6 +258,7 @@ export function createMusicRouter(
         ...(bilibiliResult.status === "fulfilled" ? bilibiliResult.value.songs : []),
         ...(localResult.status === "fulfilled" ? localResult.value.songs : []),
         ...(kugouResult.status === "fulfilled" ? kugouResult.value.songs : []),
+        ...(ytmusicResult.status === "fulfilled" ? ytmusicResult.value.songs : []),
       ];
       const albums = [
         ...(jellyfinResult.status === "fulfilled" ? jellyfinResult.value.albums : []),
@@ -491,6 +502,7 @@ export function createMusicRouter(
       "qq",
       "bilibili",
       "youtube",
+      "ytmusic",
       "kugou",
       "spotify",
       "local",

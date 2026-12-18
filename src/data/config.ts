@@ -109,6 +109,7 @@ export const GATEABLE_PROVIDERS = [
   "qq",
   "bilibili",
   "youtube",
+  "ytmusic",
   "kugou",
   "radio",
 ] as const;
@@ -140,7 +141,7 @@ export function isProviderEnabled(config: BotConfig, platform: string): boolean 
 export function defaultPlatform(config: BotConfig): GateableProvider {
   const pref = config.defaultPlatform;
   if (pref && config.enabledProviders.includes(pref)) return pref;
-  for (const p of ["netease", "qq", "kugou", "jellyfin", "bilibili", "youtube"] as const) {
+  for (const p of ["netease", "qq", "kugou", "jellyfin", "bilibili", "youtube", "ytmusic"] as const) {
     if (config.enabledProviders.includes(p)) return p;
   }
   return "netease";
@@ -241,7 +242,7 @@ export interface BotConfig {
   audioQuality: AudioQualityConfig;
   /**
    * Which gateable providers are active (see GATEABLE_PROVIDERS). Default is
-   * the online sources (NetEase/QQ/Bilibili/YouTube/Kugou); jellyfin is an
+   * the online sources (NetEase/QQ/Bilibili/YouTube/YouTube Music/Kugou); jellyfin is an
    * opt-in extra that must be listed here (Settings → Jellyfin 音乐库 toggles
    * it). Sources not listed stay disabled — the NetEase/QQ embedded sidecar
    * API servers must not start (or bind ports 3001/3200) unless enabled.
@@ -365,7 +366,7 @@ export function getDefaultConfig(): BotConfig {
       kugou: "128",
       jellyfin: "direct",
     },
-    enabledProviders: ["netease", "qq", "bilibili", "youtube", "kugou"],
+    enabledProviders: ["netease", "qq", "bilibili", "youtube", "ytmusic", "kugou"],
     defaultPlatform: null,
     radioProxy: "",
     youtubeProxy: "",

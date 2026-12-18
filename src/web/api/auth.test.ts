@@ -7,6 +7,22 @@ import type { QQMusicProvider } from "../../music/qq.js";
 import { getDefaultConfig, type JellyfinConfig } from "../../data/config.js";
 import { createAuthRouter } from "./auth.js";
 
+// 【本地新增】ytmusic 源：mock 掉 provider 模块，状态测试不起真 yt-dlp
+// 子进程（真身行为见 src/music/ytmusic.test.ts）。
+const ytmAuth = vi.hoisted(() => ({
+  getAuthStatus: vi.fn(async () => ({ loggedIn: true, nickname: "YouTube Music (yt-dlp)" })),
+  setCookie: vi.fn(),
+}));
+
+vi.mock("../../music/ytmusic.js", () => ({
+  YtmusicProvider: class {
+    readonly platform = "ytmusic" as const;
+    getAuthStatus = ytmAuth.getAuthStatus;
+    setCookie = ytmAuth.setCookie;
+    getCookie = () => "";
+  },
+}));
+
 function fakeProvider(platform: MusicProvider["platform"]): MusicProvider {
   return { platform } as unknown as MusicProvider;
 }
@@ -147,5 +163,46 @@ describe("managed QQ authentication routes", () => {
     await request(app).post("/api/auth/cookie").send({ platform: "qq", cookie: "uin=999" }).expect(200);
     expect(legacyStore.save).toHaveBeenLastCalledWith("qq", "uin=999");
     expect(qq.setCookie).toHaveBeenCalledWith("uin=999");
+  });
+});
+
+// 【本地新增】ytmusic 平台状态：与 youtube 同款——无登录概念，状态 = yt-dlp 可用性。
+describe("auth router — ytmusic 平台状态（本地新增）", () => {
+  function mount() {
+    ytmAuth.getAuthStatus.mockClear();
+    ytmAuth.setCookie.mockClear();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { (req as { user?: unknown }).user = { role: "admin" }; next(); });
+    app.use("/api/auth", createAuthRouter(
+      fakeProvider("netease"), fakeProvider("qq"), fakeProvider("bilibili"),
+      pino({ level: "silent" }),
+    ));
+    return app;
+  }
+
+  it("GET /auth/status?platform=ytmusic 报告共享的 yt-dlp 可用状态", async () => {
+    const app = mount();
+    const res = await request(app).get("/api/auth/status").query({ platform: "ytmusic" }).expect(200);
+    expect(res.body).toEqual({
+      platform: "ytmusic",
+      source: "shared",
+      loggedIn: true,
+      nickname: "YouTube Music (yt-dlp)",
+    });
+    expect(ytmAuth.getAuthStatus).toHaveBeenCalled();
+  });
+
+  it("POST /cookie 拒绝 ytmusic（无 cookie 概念，走 yt-dlp cookie 文件），不污染 netease", async () => {
+    const app = mount();
+    const res = await request(app).post("/api/auth/cookie").send({ platform: "ytmusic", cookie: "SID=1" }).expect(400);
+    expect(res.body.error).toContain("yt-dlp");
+    expect(ytmAuth.setCookie).not.toHaveBeenCalled();
+  });
+
+  it("youtube 的 /cookie 拒绝行为保持不变（回归）", async () => {
+    const app = mount();
+    const res = await request(app).post("/api/auth/cookie").send({ platform: "youtube", cookie: "SID=1" }).expect(400);
+    expect(res.body.error).toContain("yt-dlp");
   });
 });

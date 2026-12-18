@@ -1,9 +1,5 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
-import { normalizeProxyUrl } from "../net/proxy.js";
 import type { Logger } from "../logger.js";
 import type {
   MusicProvider,
@@ -19,149 +15,29 @@ import type {
   LiveStationResolver,
   LiveStreamResolution,
 } from "./provider.js";
+import {
+  findYtDlp,
+  checkYtDlpAvailable,
+  runYtDlp,
+  ytCookieArgs,
+  ytEntryToSong,
+  resolveYtAudioUrl,
+  fetchYtVideoEntry,
+  type YtDlpEntry,
+} from "./ytdlp.js";
+
+// 【本地新增】yt-dlp 共享底座（代理 / cookie 注入、二进制定位、可用性检测、
+// watch URL 解析）已抽到 ./ytdlp.ts，YouTube 与 YouTube Music 两个源共用。
+// 这里 re-export 原有公开 API——调用方（index.ts / bilibili-live.ts / 测试）
+// 的 import 路径与行为完全不变。
+export {
+  findYtDlp,
+  resetYtDlpAvailabilityCache,
+  configureYouTubeSource,
+  resetYouTubeSourceConfig,
+} from "./ytdlp.js";
 
 const execFileAsync = promisify(execFile);
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-/** Resolve the yt-dlp binary path. Checks the project bin/ dir first, then PATH.
- *  Exported: the B站直播兜底通道（bilibili-live.ts）复用同一套 bin/ → PATH 约定。 */
-export function findYtDlp(): string {
-  const exe = process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
-  const candidates = [
-    join(__dirname, "..", "..", "bin", exe),
-    join(__dirname, "..", "..", "bin", "yt-dlp"),
-    exe,
-  ];
-  for (const c of candidates) {
-    // Absolute/relative paths: only return if the file exists.
-    // Bare names: return and let execFile resolve via PATH.
-    const isBinPath = c.includes(join("bin", "yt-dlp"));
-    if (!isBinPath || existsSync(c)) return c;
-  }
-  return exe;
-}
-
-/**
- * Availability check for yt-dlp. Runs `yt-dlp --version` and caches only
- * the positive result — if the binary is missing, subsequent calls retry
- * so the user can install yt-dlp while the server is running and pick it
- * up without a restart. Used by getAuthStatus() so the UI can reflect
- * whether YouTube is actually usable.
- */
-let cachedAvailable = false;
-let pendingCheck: Promise<boolean> | null = null;
-async function checkYtDlpAvailable(): Promise<boolean> {
-  if (cachedAvailable) return true;
-  if (pendingCheck) return pendingCheck;
-  pendingCheck = (async () => {
-    try {
-      await execFileAsync(findYtDlp(), ["--version"], {
-        timeout: 5_000,
-        maxBuffer: 1024,
-      });
-      cachedAvailable = true;
-      return true;
-    } catch {
-      return false;
-    } finally {
-      pendingCheck = null;
-    }
-  })();
-  return pendingCheck;
-}
-
-/** Force re-detection on the next call (for tests). */
-export function resetYtDlpAvailabilityCache(): void {
-  cachedAvailable = false;
-  pendingCheck = null;
-}
-
-// ---------------------------------------------------------------------------
-// 【本地新增】YouTube 源配置：yt-dlp 子进程专用代理 + cookie 文件（非上游）。
-//
-// 为什么是模块级而不是构造参数：YouTubeProvider 在 BotManager 里无参构造，
-// 而代理 / cookie 来自启动时的 config.json（index.ts loadConfig 之后注入）。
-// 只影响本模块起的 yt-dlp 子进程——网易云 / QQ / 酷狗 / B站 的路径一个字节
-// 都不碰（systemd unit 故意不设全局 HTTP_PROXY，国内平台对境外出口做地区
-// 判断，挂代理反而放不出歌）。
-// ---------------------------------------------------------------------------
-
-/** 已校验的 YouTube 出站代理（normalizeProxyUrl 口径：http(s):// URL 或空）。 */
-let ytProxy = "";
-/** Netscape 格式 cookie 文件路径（只存路径；内容绝不进日志 / 错误信息）。 */
-let ytCookiesPath = "";
-
-/** 启动时注入（index.ts 在 loadConfig 后调用）。空/非法值 = 没配 = 行为不变。 */
-export function configureYouTubeSource(opts: { proxy?: unknown; cookiesPath?: unknown }): void {
-  if (opts.proxy !== undefined) ytProxy = normalizeProxyUrl(opts.proxy);
-  if (opts.cookiesPath !== undefined) {
-    ytCookiesPath = typeof opts.cookiesPath === "string" ? opts.cookiesPath.trim() : "";
-  }
-}
-
-/** 清空配置（测试隔离用）。 */
-export function resetYouTubeSourceConfig(): void {
-  ytProxy = "";
-  ytCookiesPath = "";
-}
-
-/**
- * --cookies 参数：youtubeCookies 非空且文件存在时追加到每条 yt-dlp 命令。
- * 文件缺失（还没放 cookie / 路径写错）时静默不加——yt-dlp 不带 cookie 照跑，
- * 由 YouTube 风控决定放不放行。绝不打印 cookie 内容，只可能出现路径。
- */
-function ytCookieArgs(): string[] {
-  if (!ytCookiesPath || !existsSync(ytCookiesPath)) return [];
-  return ["--cookies", ytCookiesPath];
-}
-
-/** 给 env 副本注入代理变量（yt-dlp 原生认这四个；只改副本，不动 process.env）。 */
-function applyYtProxyEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (ytProxy) {
-    env.HTTP_PROXY = ytProxy;
-    env.HTTPS_PROXY = ytProxy;
-    env.http_proxy = ytProxy;
-    env.https_proxy = ytProxy;
-  }
-  return env;
-}
-
-async function runYtDlp(args: string[], timeoutMs = 30_000): Promise<string> {
-  const binary = findYtDlp();
-  const env = applyYtProxyEnv({ ...process.env });
-  const { stdout } = await execFileAsync(binary, [...args, ...ytCookieArgs()], {
-    timeout: timeoutMs,
-    env,
-    maxBuffer: 10 * 1024 * 1024,
-  });
-  return stdout;
-}
-
-interface YtDlpEntry {
-  id: string;
-  title: string;
-  uploader?: string;
-  channel?: string;
-  duration?: number;
-  thumbnail?: string;
-  webpage_url?: string;
-  url?: string;
-  entries?: YtDlpEntry[];
-  _type?: string;
-}
-
-function entryToSong(entry: YtDlpEntry): Song {
-  return {
-    id: entry.id ?? "",
-    name: entry.title ?? "Unknown",
-    artist: entry.uploader ?? entry.channel ?? "YouTube",
-    album: "YouTube",
-    duration: Math.round(entry.duration ?? 0),
-    coverUrl: entry.thumbnail ?? "",
-    platform: "youtube",
-  };
-}
 
 export class YouTubeProvider implements MusicProvider {
   readonly platform = "youtube" as const;
@@ -185,7 +61,7 @@ export class YouTubeProvider implements MusicProvider {
         .slice(offset, offset + limit)
         .map((line) => {
           const entry = JSON.parse(line) as YtDlpEntry;
-          return entryToSong(entry);
+          return ytEntryToSong(entry, "youtube");
         });
       return { songs, playlists: [], albums: [] };
     } catch {
@@ -194,24 +70,12 @@ export class YouTubeProvider implements MusicProvider {
   }
 
   async getSongUrl(songId: string): Promise<SongUrlResult | null> {
-    try {
-      const url = `https://www.youtube.com/watch?v=${songId}`;
-      const raw = await runYtDlp([
-        url,
-        "--get-url",
-        "-f",
-        "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
-        "--no-warnings",
-        "--quiet",
-      ], 45_000);
-      const audioUrl = raw.trim().split("\n")[0];
-      // requireProxy：googlevideo.com 境内直连不可达，拉流子进程必须走代理
-      // （applyStreamProxy 挂 config.youtubeProxy，未配置回退 radioProxy，
-      // 两者都空 = 直连，与历史行为一致）。
-      return audioUrl ? { url: audioUrl, requireProxy: true } : null;
-    } catch {
-      return null;
-    }
+    // 共享解析（与 YtmusicProvider 同一段格式串，见 ytdlp.ts）。
+    // requireProxy：googlevideo.com 境内直连不可达，拉流子进程必须走代理
+    // （applyStreamProxy 挂 config.youtubeProxy，未配置回退 radioProxy，
+    // 两者都空 = 直连，与历史行为一致）。
+    const audioUrl = await resolveYtAudioUrl(songId);
+    return audioUrl ? { url: audioUrl, requireProxy: true } : null;
   }
 
   setQuality(quality: string): void {
@@ -223,14 +87,8 @@ export class YouTubeProvider implements MusicProvider {
   }
 
   async getSongDetail(songId: string): Promise<Song | null> {
-    try {
-      const url = `https://www.youtube.com/watch?v=${songId}`;
-      const raw = await runYtDlp([url, "--dump-json", "--no-warnings", "--quiet"]);
-      const entry = JSON.parse(raw.trim()) as YtDlpEntry;
-      return entryToSong(entry);
-    } catch {
-      return null;
-    }
+    const entry = await fetchYtVideoEntry(songId);
+    return entry ? ytEntryToSong(entry, "youtube") : null;
   }
 
   async getPlaylistSongs(playlistId: string): Promise<Song[]> {
@@ -246,7 +104,7 @@ export class YouTubeProvider implements MusicProvider {
         "--quiet",
       ], 60_000);
       const lines = raw.trim().split("\n").filter(Boolean);
-      return lines.map((line) => entryToSong(JSON.parse(line) as YtDlpEntry));
+      return lines.map((line) => ytEntryToSong(JSON.parse(line) as YtDlpEntry, "youtube"));
     } catch {
       return [];
     }

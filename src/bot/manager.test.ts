@@ -246,3 +246,52 @@ describe("BotManager.loadSavedBots — autoStart retry", () => {
     expect(retrySpy).not.toHaveBeenCalled();
   });
 });
+
+// 【本地新增】ytmusic 源注册：BotManager 内部构造 YtmusicProvider 并透传给
+// 每个 BotInstance——getProviderFor("ytmusic") 必须路由到它（youtube 不变）。
+describe("BotManager — ytmusic provider wiring (本地新增)", () => {
+  const dirs: string[] = [];
+  let db: BotDatabase | undefined;
+
+  afterEach(() => {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+    db = undefined;
+    for (const d of dirs) {
+      rmSync(d, { recursive: true, force: true });
+    }
+    dirs.length = 0;
+  });
+
+  it("created bots route platform=ytmusic to a YtmusicProvider", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tsmusicbot-ytm-wiring-"));
+    dirs.push(dir);
+    const configPath = join(dir, "config.json");
+    const config = getDefaultConfig();
+    saveConfig(configPath, config);
+    db = createDatabase(":memory:");
+    const permissions = createPermissionStore(db.db);
+    const provider = {} as unknown as MusicProvider;
+    const manager = new BotManager(
+      provider, provider, provider, db, config, stubLogger,
+      {} as unknown as AvatarStore, permissions, configPath,
+    );
+
+    const bot = await manager.createBot({
+      name: "ytm1",
+      serverAddress: "localhost",
+      serverPort: 9987,
+      nickname: "ytm1",
+    });
+
+    const ytm = bot.getProviderFor("ytmusic");
+    expect(ytm.platform).toBe("ytmusic");
+    // youtube 路由保持不变。
+    expect(bot.getProviderFor("youtube").platform).toBe("youtube");
+
+    bot.disconnect();
+  });
+});

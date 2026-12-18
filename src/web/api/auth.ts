@@ -5,6 +5,7 @@ import type { QQMusicProvider } from "../../music/qq.js";
 import { normalizeCookie } from "../../music/cookie-normalize.js";
 import { musicRequestError } from "../../music/request-error.js";
 import { YouTubeProvider } from "../../music/youtube.js";
+import { YtmusicProvider } from "../../music/ytmusic.js";
 import type { CookieStore } from "../../music/auth.js";
 import type { Logger } from "../../logger.js";
 import type { BotConfig, JellyfinConfig } from "../../data/config.js";
@@ -32,10 +33,13 @@ export function createAuthRouter(
   // YouTube is auth-less; we only use this instance so /auth/status can
   // report whether yt-dlp is actually installed (loggedIn=false otherwise).
   const youtubeProvider: MusicProvider = new YouTubeProvider();
+  // 【本地新增】YouTube Music 与 YouTube 同款：无登录概念，状态 = yt-dlp 可用性。
+  const ytmusicProvider: MusicProvider = new YtmusicProvider();
 
   function getProvider(platform?: string): MusicProvider {
     if (platform === "bilibili") return bilibiliProvider;
     if (platform === "youtube") return youtubeProvider;
+    if (platform === "ytmusic") return ytmusicProvider;
     if (platform === "kugou" && kugouProvider) return kugouProvider;
     if (platform === "spotify" && spotifyProvider) return spotifyProvider;
     if (platform === "jellyfin" && jellyfinProvider) return jellyfinProvider;
@@ -246,12 +250,17 @@ export function createAuthRouter(
       res.status(400).json({ error: "cookie is required" });
       return;
     }
-    // YouTube has no cookie concept — reject instead of falling through and
-    // clobbering the NetEase cookie entry.
-    if (platform === "youtube") {
+    // YouTube / YouTube Music have no cookie concept — reject instead of
+    // falling through and clobbering the NetEase cookie entry.（YTM 的 cookie
+    // 走 config.youtubeCookies 文件，由 runYtDlp 统一追加 --cookies。）
+    if (platform === "youtube" || platform === "ytmusic") {
       res
         .status(400)
-        .json({ error: "YouTube does not use cookies (uses yt-dlp binary)" });
+        .json({
+          error: platform === "ytmusic"
+            ? "YouTube Music does not use cookies (uses yt-dlp binary)"
+            : "YouTube does not use cookies (uses yt-dlp binary)",
+        });
       return;
     }
     // Jellyfin auth is server-configured (Settings → connection card), not

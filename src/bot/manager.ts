@@ -7,6 +7,7 @@ import {
 } from "./instance.js";
 import type { MusicProvider } from "../music/provider.js";
 import { YouTubeProvider } from "../music/youtube.js";
+import { YtmusicProvider } from "../music/ytmusic.js";
 import type { BotDatabase } from "../data/database.js";
 import { saveConfig, type BotConfig } from "../data/config.js";
 import type { Logger } from "../logger.js";
@@ -78,6 +79,8 @@ export class BotManager extends EventEmitter {
   private qqProvider: MusicProvider;
   private bilibiliProvider: MusicProvider;
   private youtubeProvider: MusicProvider;
+  /** 【本地新增】YouTube Music 源（搜索 + 播放复用 YouTube 解析）。 */
+  private ytmusicProvider: MusicProvider;
   private localProvider: MusicProvider;
   private kugouProvider: MusicProvider;
   private spotifyProvider: MusicProvider;
@@ -123,6 +126,7 @@ export class BotManager extends EventEmitter {
     this.qqProvider = qqProvider;
     this.bilibiliProvider = bilibiliProvider;
     this.youtubeProvider = new YouTubeProvider();
+    this.ytmusicProvider = new YtmusicProvider();
     this.localProvider = localProvider ?? neteaseProvider;
     this.kugouProvider = kugouProvider ?? neteaseProvider;
     this.spotifyProvider = spotifyProvider ?? neteaseProvider;
@@ -168,6 +172,7 @@ export class BotManager extends EventEmitter {
       qqProvider: this.qqProvider,
       bilibiliProvider: this.bilibiliProvider,
       youtubeProvider: this.youtubeProvider,
+      ytmusicProvider: this.ytmusicProvider,
       localProvider: this.localProvider,
       kugouProvider: this.kugouProvider,
       spotifyProvider: this.spotifyProvider,
@@ -316,6 +321,7 @@ export class BotManager extends EventEmitter {
         qqProvider: this.qqProvider,
         bilibiliProvider: this.bilibiliProvider,
         youtubeProvider: this.youtubeProvider,
+      ytmusicProvider: this.ytmusicProvider,
         localProvider: this.localProvider,
         kugouProvider: this.kugouProvider,
         spotifyProvider: this.spotifyProvider,
@@ -378,6 +384,7 @@ export class BotManager extends EventEmitter {
         qqProvider: this.qqProvider,
         bilibiliProvider: this.bilibiliProvider,
         youtubeProvider: this.youtubeProvider,
+      ytmusicProvider: this.ytmusicProvider,
         localProvider: this.localProvider,
         kugouProvider: this.kugouProvider,
         spotifyProvider: this.spotifyProvider,

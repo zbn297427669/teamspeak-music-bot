@@ -62,6 +62,7 @@ const PLATFORM_BADGES: Record<string, { label: string; class: string }> = {
   kugou: { label: '酷狗', class: 'badge-kugou' },
   bilibili: { label: 'B站', class: 'badge-bilibili' },
   youtube: { label: 'YouTube', class: 'badge-youtube' },
+  ytmusic: { label: 'YouTube Music', class: 'badge-ytmusic' },
   spotify: { label: 'Spotify', class: 'badge-spotify' },
   jellyfin: { label: 'Jellyfin', class: 'badge-jellyfin' },
   local: { label: '本地', class: 'badge-local' },
@@ -205,6 +206,12 @@ function formatDuration(seconds: number): string {
 }
 
 .badge-youtube {
+  background: var(--brand-youtube-12);
+  color: var(--brand-youtube);
+}
+
+/* YouTube Music：与 badge-youtube 同系品牌红。 */
+.badge-ytmusic {
   background: var(--brand-youtube-12);
   color: var(--brand-youtube);
 }

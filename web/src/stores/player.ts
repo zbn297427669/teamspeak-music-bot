@@ -12,7 +12,7 @@ export interface Song {
   album: string;
   duration: number;
   coverUrl: string;
-  platform: 'netease' | 'qq' | 'bilibili' | 'youtube' | 'local' | 'kugou' | 'spotify' | 'jellyfin' | 'radio';
+  platform: 'netease' | 'qq' | 'bilibili' | 'youtube' | 'ytmusic' | 'local' | 'kugou' | 'spotify' | 'jellyfin' | 'radio';
   /** Endless live stream (internet radio): no duration, no seeking. */
   live?: boolean;
   requestedBy?: string;
