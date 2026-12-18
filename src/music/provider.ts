@@ -5,6 +5,8 @@ export type Platform =
   | "qq"
   | "bilibili"
   | "youtube"
+  /** 【本地新增】YouTube Music：搜索走 music.youtube.com，播放复用 YouTube 解析。 */
+  | "ytmusic"
   | "local"
   | "kugou"
   | "spotify"

@@ -116,6 +116,12 @@
           @click="selectedSource = 'kugou'"
         >酷狗</button>
         <button
+          v-if="sourceEnabled('ytmusic')"
+          class="source-btn"
+          :class="{ active: selectedSource === 'ytmusic' }"
+          @click="selectedSource = 'ytmusic'"
+        >YouTube Music</button>
+        <button
           v-if="hasLocalSongs"
           class="source-btn"
           :class="{ active: selectedSource === 'local' }"
@@ -157,7 +163,7 @@
           单曲<span class="tab-count">{{ filteredSongs.length }}</span>
         </button>
         <button
-          v-if="selectedSource !== 'bilibili' && selectedSource !== 'local' && selectedSource !== 'kugou'"
+          v-if="selectedSource !== 'bilibili' && selectedSource !== 'local' && selectedSource !== 'kugou' && selectedSource !== 'ytmusic'"
           class="tab"
           :class="{ active: activeTab === 'albums' }"
           @click="activeTab = 'albums'"
@@ -165,7 +171,7 @@
           专辑<span class="tab-count">{{ filteredAlbums.length }}</span>
         </button>
         <button
-          v-if="selectedSource !== 'bilibili' && selectedSource !== 'local' && selectedSource !== 'kugou'"
+          v-if="selectedSource !== 'bilibili' && selectedSource !== 'local' && selectedSource !== 'kugou' && selectedSource !== 'ytmusic'"
           class="tab"
           :class="{ active: activeTab === 'playlists' }"
           @click="activeTab = 'playlists'"
@@ -286,9 +292,9 @@ const router = useRouter();
 
 const SOURCE_STORAGE_KEY = 'search-source';
 
-type SearchSource = 'jellyfin' | 'netease' | 'qq' | 'bilibili' | 'local' | 'kugou';
+type SearchSource = 'jellyfin' | 'netease' | 'qq' | 'bilibili' | 'local' | 'kugou' | 'ytmusic';
 
-const SEARCH_SOURCES: SearchSource[] = ['jellyfin', 'netease', 'qq', 'bilibili', 'local', 'kugou'];
+const SEARCH_SOURCES: SearchSource[] = ['jellyfin', 'netease', 'qq', 'bilibili', 'local', 'kugou', 'ytmusic'];
 
 function loadSource(): SearchSource {
   try {
@@ -631,6 +637,7 @@ function badgeLabel(platform: string): string {
   if (platform === 'qq') return 'QQ';
   if (platform === 'bilibili') return 'B站';
   if (platform === 'youtube') return 'YouTube';
+  if (platform === 'ytmusic') return 'YouTube Music';
   if (platform === 'local') return '本地';
   if (platform === 'kugou') return '酷狗';
   if (platform === 'jellyfin') return 'Jellyfin';
@@ -641,6 +648,7 @@ function badgeClass(platform: string): string {
   if (platform === 'qq') return 'badge-qq';
   if (platform === 'bilibili') return 'badge-bilibili';
   if (platform === 'youtube') return 'badge-youtube';
+  if (platform === 'ytmusic') return 'badge-ytmusic';
   if (platform === 'local') return 'badge-local';
   if (platform === 'kugou') return 'badge-kugou';
   if (platform === 'jellyfin') return 'badge-jellyfin';
@@ -1146,6 +1154,12 @@ onMounted(async () => {
 }
 
 .badge-youtube {
+  background: var(--brand-youtube-12);
+  color: var(--brand-youtube);
+}
+
+/* YouTube Music：与 badge-youtube 同系品牌红。 */
+.badge-ytmusic {
   background: var(--brand-youtube-12);
   color: var(--brand-youtube);
 }

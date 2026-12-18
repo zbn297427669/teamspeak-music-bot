@@ -221,7 +221,7 @@ describe("config", () => {
 
   it("defaults to the online sources with jellyfin as opt-in (disabled)", () => {
     const config = getDefaultConfig();
-    expect(config.enabledProviders).toEqual(["netease", "qq", "bilibili", "youtube", "kugou"]);
+    expect(config.enabledProviders).toEqual(["netease", "qq", "bilibili", "youtube", "ytmusic", "kugou"]);
     expect(config.enabledProviders).not.toContain("jellyfin");
   });
 
@@ -231,7 +231,7 @@ describe("config", () => {
     // A config written before enabledProviders existed: no such field.
     writeFileSync(path, JSON.stringify({ webPort: 4000 }));
     const config = loadConfig(path);
-    expect(config.enabledProviders).toEqual(["netease", "qq", "bilibili", "youtube", "kugou"]);
+    expect(config.enabledProviders).toEqual(["netease", "qq", "bilibili", "youtube", "ytmusic", "kugou"]);
     expect(defaultPlatform(config)).toBe("netease");
   });
 

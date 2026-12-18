@@ -721,7 +721,7 @@
       <p class="profile-section-hint">
         设置不带音源参数时（如聊天里的 <code>!play 歌名</code> 或网页搜索）默认使用的音源。
         例如把默认音源设为「哔哩哔哩」后，点播 B 站音乐就不用每次都加 <code>-b</code>。
-        选择「自动」则按内置优先级挑选第一个已启用的音源（网易云 → QQ → 酷狗 → Jellyfin → 哔哩哔哩 → YouTube）。
+        选择「自动」则按内置优先级挑选第一个已启用的音源（网易云 → QQ → 酷狗 → Jellyfin → 哔哩哔哩 → YouTube → YouTube Music）。
       </p>
       <div class="setting-row">
         <div class="setting-label">
@@ -1738,6 +1738,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   kugou: '酷狗音乐',
   bilibili: '哔哩哔哩',
   youtube: 'YouTube',
+  ytmusic: 'YouTube Music',
   jellyfin: 'Jellyfin',
   radio: '网络电台',
 };

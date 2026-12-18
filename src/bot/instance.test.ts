@@ -448,6 +448,15 @@ describe("BotInstance.getProviderFor — spotify routing", () => {
   });
 });
 
+// 【本地新增】ytmusic 源路由：platform=ytmusic 的曲目走正常队列解析。
+describe("BotInstance.getProviderFor — ytmusic routing (本地新增)", () => {
+  it("getProviderFor routes 'ytmusic' to the injected ytmusic provider", () => {
+    const ytm = { platform: "ytmusic" } as any;
+    const ctx = { ytmusicProvider: ytm } as any;
+    expect(BotInstance.prototype.getProviderFor.call(ctx, "ytmusic" as any)).toBe(ytm);
+  });
+});
+
 // --- Spotify orchestration (Task 7 + Correction C4) ------------------------
 // These drive the REAL prototype methods on a hand-built ctx (the file's
 // established `.call(ctx)` style) and assert the routing DECISIONS. Live audio
@@ -1341,6 +1350,7 @@ describe("BotInstance — spotifyOAuth threading to the controller factory (C3.1
       qqProvider: provider,
       bilibiliProvider: provider,
       youtubeProvider: provider,
+      ytmusicProvider: provider,
       database,
       config: { spotify: {} } as unknown as BotConfig,
       logger,
@@ -1507,6 +1517,7 @@ describe("BotInstance — restores persisted player settings on construction (#1
       qqProvider: provider,
       bilibiliProvider: provider,
       youtubeProvider: provider,
+      ytmusicProvider: provider,
       database,
       config: { spotify: {} } as unknown as BotConfig,
       logger,

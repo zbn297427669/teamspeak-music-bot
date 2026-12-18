@@ -17,6 +17,22 @@ import { createRequireAuth } from "../middleware/requireAuth.js";
 import { SESSION_COOKIE_NAME } from "../auth/validateSession.js";
 import { createMusicRouter, createLocalUploadBody } from "./music.js";
 
+// 【本地新增】ytmusic 源：mock 掉 provider 模块，路由测试不起真 yt-dlp
+// 子进程（真身行为见 src/music/ytmusic.test.ts）。假 search 的行为由
+// ytm.search 控制；mock 工厂只能引用 vi.hoisted 的变量。
+const ytm = vi.hoisted(() => ({
+  search: vi.fn(
+    async (): Promise<SearchResult> => ({ songs: [], playlists: [], albums: [] }),
+  ),
+}));
+
+vi.mock("../../music/ytmusic.js", () => ({
+  YtmusicProvider: class {
+    readonly platform = "ytmusic" as const;
+    search = ytm.search;
+  },
+}));
+
 const empty: SearchResult = { songs: [], albums: [], playlists: [] };
 
 function fakeProvider(platform: MusicProvider["platform"]): MusicProvider {
@@ -628,5 +644,83 @@ describe("music router GET /search/all artist aggregation", () => {
       { id: "1", name: "N", avatarUrl: "", platform: "netease" },
       { id: "2", name: "Q", avatarUrl: "", platform: "qq" },
     ]);
+  });
+});
+
+// 【本地新增】ytmusic 源：门控（enabledProviders）+ 搜索聚合接入。
+describe("music router — ytmusic 源门控与聚合（本地新增）", () => {
+  function ytmSong() {
+    return {
+      id: "dQw4w9WgXcQ",
+      name: "Never Gonna Give You Up",
+      artist: "Rick Astley",
+      album: "YouTube Music",
+      duration: 212,
+      coverUrl: "",
+      platform: "ytmusic" as const,
+    };
+  }
+
+  function mount(config?: BotConfig) {
+    ytm.search.mockReset();
+    ytm.search.mockResolvedValue({ songs: [ytmSong()], playlists: [], albums: [] });
+    const app = express();
+    app.use(
+      "/api/music",
+      createMusicRouter(
+        fakeProvider("netease"),
+        fakeProvider("qq"),
+        fakeProvider("bilibili"),
+        pino({ level: "silent" }),
+        undefined,
+        config,
+      ),
+    );
+    return app;
+  }
+
+  function configWithoutYtmusic(): BotConfig {
+    const config = getDefaultConfig();
+    config.enabledProviders = config.enabledProviders.filter((p) => p !== "ytmusic");
+    return config;
+  }
+
+  it("默认配置启用 ytmusic：/search?platform=ytmusic 路由到 YtmusicProvider", async () => {
+    const app = mount(getDefaultConfig());
+    const res = await request(app).get("/api/music/search?q=rick&platform=ytmusic&limit=5");
+    expect(res.status).toBe(200);
+    expect(ytm.search).toHaveBeenCalledWith("rick", 5, 0);
+    expect(res.body.songs).toHaveLength(1);
+    expect(res.body.songs[0].platform).toBe("ytmusic");
+  });
+
+  it("ytmusic 停用时 /search?platform=ytmusic 返回 400 且不调 provider", async () => {
+    const app = mount(configWithoutYtmusic());
+    const res = await request(app).get("/api/music/search?q=rick&platform=ytmusic");
+    expect(res.status).toBe(400);
+    expect(ytm.search).not.toHaveBeenCalled();
+  });
+
+  it("GET /providers 默认把 ytmusic 列为已启用", async () => {
+    const app = mount(getDefaultConfig());
+    const res = await request(app).get("/api/music/providers");
+    expect(res.status).toBe(200);
+    expect(res.body.enabled).toContain("ytmusic");
+  });
+
+  it("/search/all 启用时并入 ytmusic 结果", async () => {
+    const app = mount(getDefaultConfig());
+    const res = await request(app).get("/api/music/search/all?q=rick");
+    expect(res.status).toBe(200);
+    expect(ytm.search).toHaveBeenCalledWith("rick", 20);
+    expect(res.body.songs.some((s: { platform: string }) => s.platform === "ytmusic")).toBe(true);
+  });
+
+  it("/search/all 停用时跳过 ytmusic（不搜索、不混入结果）", async () => {
+    const app = mount(configWithoutYtmusic());
+    const res = await request(app).get("/api/music/search/all?q=rick");
+    expect(res.status).toBe(200);
+    expect(ytm.search).not.toHaveBeenCalled();
+    expect(res.body.songs.every((s: { platform: string }) => s.platform !== "ytmusic")).toBe(true);
   });
 });

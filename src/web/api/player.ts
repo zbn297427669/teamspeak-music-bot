@@ -74,7 +74,9 @@ export function createPlayerRouter(
   /** Platform names the bot resolves as-is; anything else means NetEase. */
   // "radio" 是本地 fork 的网络电台音源（上游没有）；不加进来请求里的 radio
   // 会被静默降级成 netease，电台 FM/播放全废。
-  const PASSTHROUGH = new Set(["bilibili", "qq", "youtube", "local", "kugou", "jellyfin", "radio"]);
+  // "ytmusic" 是本地 fork 的 YouTube Music 源：不加进来请求里的 ytmusic
+  // 会被静默降级成 netease。
+  const PASSTHROUGH = new Set(["bilibili", "qq", "youtube", "ytmusic", "local", "kugou", "jellyfin", "radio"]);
   const sharedProviderFor = (bot: any, platform: unknown): MusicProvider =>
     bot.getProviderFor(PASSTHROUGH.has(platform as string) ? platform : "netease");
 
