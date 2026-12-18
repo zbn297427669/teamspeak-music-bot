@@ -17,7 +17,7 @@ import { LocalRadioStore } from "./music/radio-local.js";
 import { StationHealthStore } from "./data/station-health.js";
 import { BiliLiveResolver } from "./music/bilibili-live.js";
 import { BiliStationNameSync, biliNameRefreshIntervalMs } from "./music/bili-name-sync.js";
-import { YouTubeLiveResolver } from "./music/youtube.js";
+import { YouTubeLiveResolver, configureYouTubeSource } from "./music/youtube.js";
 import { SpotifyProvider } from "./music/spotify/provider.js";
 import { SpotifyOAuth, createFileOAuthTokenStore } from "./music/spotify/spotify-oauth.js";
 import { createCookieStore } from "./music/auth.js";
@@ -150,12 +150,21 @@ async function main() {
     store: radioLocalStore,
     intervalMs: biliNameRefreshIntervalMs(),
   });
+  // 【本地新增】YouTube 源配置注入：yt-dlp 子进程专用代理（config.youtubeProxy）
+  // 与 cookie 文件路径（config.youtubeCookies，只存路径、绝不打印内容）。只作用
+  // 于 YouTube 这一路的 yt-dlp 子进程；国内平台（网易云/QQ/酷狗/B站）路径不变
+  // ——systemd unit 故意不设全局 HTTP_PROXY，正是为了不让境外出口污染国内音源。
+  configureYouTubeSource({
+    proxy: config.youtubeProxy,
+    cookiesPath: config.youtubeCookies,
+  });
   // 【本地新增】YouTube 直播解析器：yt-dlp 单通道，必须走代理（境内直连不可达）。
-  // 解析子进程用 config.radioProxy（yt-dlp 原生认 HTTP(S)_PROXY），拉流复用电台台
-  // 的同一代理（applyStreamProxy 对 radio/live 台自动挂 radioProxy），两路一致。
+  // 解析子进程代理优先级：config.youtubeProxy（YouTube 专用）> config.radioProxy
+  // （电台复用，youtubeProxy 未配置时保持旧行为可用）。拉流侧解析结果带
+  // requireProxy，applyStreamProxy 按同一优先级挂 ffmpeg 子进程代理，两路一致。
   const ytLiveResolver = new YouTubeLiveResolver({
     logger,
-    proxy: config.radioProxy,
+    proxy: config.youtubeProxy || config.radioProxy,
   });
   // 【本地】radioProxy 只作用电台这一路（目录、探测、ICY、ffmpeg 拉流），
   // 空串就是直连；国内音源不受影响。B站直播解析器自带强制直连，不受此代理影响。

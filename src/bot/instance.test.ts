@@ -2849,6 +2849,76 @@ describe("resolveAndPlay — live-station terminal states & B站 wiring", () => 
     expect(player.play).toHaveBeenCalledWith("http://cdn/x.mp3", 0, 200, false);
   });
 
+  // --- 【本地新增】YouTube 源 requireProxy：拉流子进程必走代理 --------------
+  function youtubeSong() {
+    return { ...spotifySong(), platform: "youtube" as const, url: "" };
+  }
+
+  it("requireProxy 结果挂 config.youtubeProxy（YouTube 专用代理优先）", async () => {
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({
+      getSongUrl: async () => ({
+        url: "https://manifest.googlevideo.com/audio",
+        requireProxy: true,
+      }),
+    });
+    ctx.config = { youtubeProxy: "http://127.0.0.1:7897", radioProxy: "http://radio:1" };
+
+    expect(await resolveAndPlayLive.call(ctx, youtubeSong())).toBe(true);
+    expect(player.setStreamProxy).toHaveBeenCalledWith("http://127.0.0.1:7897");
+  });
+
+  it("requireProxy 且 youtubeProxy 未配置时回退 radioProxy（YouTube 直播旧行为可用）", async () => {
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({
+      getSongUrl: async () => ({ url: "https://manifest.googlevideo.com/audio", requireProxy: true }),
+    });
+    ctx.config = { youtubeProxy: "", radioProxy: "http://radio:1" };
+
+    expect(await resolveAndPlayLive.call(ctx, youtubeSong())).toBe(true);
+    expect(player.setStreamProxy).toHaveBeenCalledWith("http://radio:1");
+  });
+
+  it("requireProxy 但两个代理都没配置 → 直连（与没有该标记时行为一致）", async () => {
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({
+      getSongUrl: async () => ({ url: "https://manifest.googlevideo.com/audio", requireProxy: true }),
+    });
+    ctx.config = { youtubeProxy: "", radioProxy: "" };
+
+    expect(await resolveAndPlayLive.call(ctx, youtubeSong())).toBe(true);
+    expect(player.setStreamProxy).toHaveBeenCalledWith(null);
+  });
+
+  it("bypassProxy 与 requireProxy 同时出现时 bypassProxy 优先（强制直连）", async () => {
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({
+      getSongUrl: async () => ({
+        url: "https://cdn-bili.live/flv",
+        bypassProxy: true,
+        requireProxy: true,
+      }),
+    });
+    ctx.config = { youtubeProxy: "http://127.0.0.1:7897" };
+
+    expect(await resolveAndPlayLive.call(ctx, biliSong())).toBe(true);
+    expect(player.setStreamProxy).toHaveBeenCalledWith(null);
+  });
+
+  it("国内平台不受 youtubeProxy 影响：无 requireProxy 标记的曲目照旧直连", async () => {
+    const player = { ...makePlayer(), setStreamProxy: vi.fn(), setStreamHeaders: vi.fn() };
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+    ctx.getProviderFor.mockReturnValue({ getSongUrl: async () => ({ url: "http://cdn/x.mp3" }) });
+    ctx.config = { youtubeProxy: "http://127.0.0.1:7897" };
+
+    expect(await resolveAndPlayLive.call(ctx, { ...spotifySong(), platform: "netease" })).toBe(true);
+    expect(player.setStreamProxy).toHaveBeenCalledWith(null);
+  });
+
   // --- 节流刷新成功 → 正在播放显示名同步（owner 决策 2026-12 二次） ---------
   // 起播触发的是 fire-and-forget 的 Promise 通知：resolve 出新显示名才动
   // 正在播放，且必须做身份校验（已切歌不动）+ stateChange 广播。假件用可控

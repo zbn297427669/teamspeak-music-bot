@@ -48,6 +48,14 @@ export interface SongUrlResult {
    */
   bypassProxy?: boolean;
   /**
+   * 这条流必须经代理拉取（bypassProxy 的反向标记）：YouTube 的
+   * googlevideo.com 境内直连不可达。applyStreamProxy 见到 true 就挂
+   * config.youtubeProxy（未配置时回退 radioProxy，两者都空则直连——
+   * 与没有该字段时的行为一致）。与 bypassProxy 互斥，同时出现时
+   * bypassProxy 优先（直连标记更保守）。
+   */
+  requireProxy?: boolean;
+  /**
    * 直播间未开播（B站双通道一致确认）。不是失败：不burn通用重试预算、
    * 不计死台标记，调用方按「跳过」处理并给出「主播未开播」提示。
    */
@@ -90,6 +98,9 @@ export interface LiveStreamResolution {
   headers?: Record<string, string>;
   /** 强制直连（国内源），播放器子进程不走代理。 */
   bypassProxy?: boolean;
+  /** 必须经代理拉流（YouTube 直播）：RadioProvider 透传给 SongUrlResult，
+   *  applyStreamProxy 据此挂 youtubeProxy（回退 radioProxy）。 */
+  requireProxy?: boolean;
   /** 未开播（不算失败、不计死台）。 */
   notLive?: boolean;
   /** B站直播间房间号：起播后触发台名节流刷新（24h 间隔）。 */

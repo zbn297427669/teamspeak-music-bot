@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
+import { writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Logger } from "../logger.js";
 import {
   YT_LIVE_RETRY_DELAY_MS,
   YT_LIVE_TIMEOUT_MS,
   YOUTUBE_LIVE_GROUP,
   YouTubeLiveResolver,
+  configureYouTubeSource,
+  resetYouTubeSourceConfig,
   isYouTubeLiveUrl,
   selectYtLiveFormat,
   type YtLiveRunner,
@@ -133,8 +138,10 @@ describe("YouTubeLiveResolver.resolve — live outcomes", () => {
     expect(res.url).toBe("https://manifest.googlevideo.com/audio-high");
     // 实测 YouTube 直播的头在 info 级（格式级缺省）。
     expect(res.headers?.["User-Agent"]).toBe("Mozilla/5.0");
-    // YouTube 必须走代理：绝不标记 bypassProxy（拉流侧按电台台挂 radioProxy）。
+    // YouTube 必须走代理：绝不标记 bypassProxy，而是 requireProxy
+    // （RadioProvider 透传 → applyStreamProxy 挂 youtubeProxy，回退 radioProxy）。
     expect(res.bypassProxy).toBeUndefined();
+    expect(res.requireProxy).toBe(true);
     expect(res.notLive).toBeUndefined();
     // 子进程参数与环境：-J 元数据 + 30s 超时。
     const [args, opts] = (runner as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
@@ -154,6 +161,29 @@ describe("YouTubeLiveResolver.resolve — live outcomes", () => {
     expect(seenEnv!.HTTPS_PROXY).toBe("http://proxy.example:8080");
     expect(seenEnv!.http_proxy).toBe("http://proxy.example:8080");
     expect(seenEnv!.https_proxy).toBe("http://proxy.example:8080");
+  });
+
+  it("appends --cookies to the yt-dlp args when a cookie file is configured", async () => {
+    const runner = runnerWith({ stdout: JSON.stringify(liveInfo()), stderr: "", code: 0 });
+    const r = makeResolver({ runner });
+    const cookiePath = join(tmpdir(), `yt-live-cookies-${process.pid}.txt`);
+    writeFileSync(cookiePath, "# Netscape HTTP Cookie File\n");
+    try {
+      configureYouTubeSource({ cookiesPath: cookiePath });
+      await r.resolve("https://youtu.be/rFZHOHl-L8A");
+      const [args] = (runner as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(args).toEqual([
+        "https://youtu.be/rFZHOHl-L8A",
+        "-J",
+        "--no-warnings",
+        "--quiet",
+        "--cookies",
+        cookiePath,
+      ]);
+    } finally {
+      resetYouTubeSourceConfig();
+      rmSync(cookiePath, { force: true });
+    }
   });
 
   it("leaves the env untouched when no proxy is configured", async () => {
@@ -267,8 +297,8 @@ describe("YouTubeLiveResolver.resolve — transient failures & bounded retry", (
     expect(runner).toHaveBeenCalledTimes(2); // 1 + 1 bounded retry
     expect(sleep).toHaveBeenCalledExactlyOnceWith(YT_LIVE_RETRY_DELAY_MS);
     expect(res.error).toContain("Failed to connect");
-    // 未配代理时附带排查提示。
-    expect(res.error).toContain("radioProxy");
+    // 未配代理时附带排查提示（【本地新增】提示语已改为「YouTube/电台代理」）。
+    expect(res.error).toContain("未配置");
   });
 
   it("no proxy hint when a proxy IS configured", async () => {
