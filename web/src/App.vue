@@ -344,6 +344,9 @@ onMounted(async () => {
   // Search or Playlist render hearts correctly without first visiting Home.
   // (fire-and-forget; fetchFavorites swallows the 401 when not yet logged in.)
   playerStore.fetchFavorites();
+  // 平台筛选的下拉选项要按 enabledProviders 门控——挂载即拉一次，别等
+  // 用户先访问首页/音乐库才亮出来。（fetchHomeData 稍后会再拉，幂等。）
+  playerStore.fetchProviders();
   // Non-critical: reads savedQueuesEnabled so the nav entry can show/hide.
   // Guests get a 403 (swallowed) → the entry stays hidden for them.
   if (!session.isGuest.value) playerStore.fetchBotSettings();

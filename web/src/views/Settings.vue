@@ -57,6 +57,17 @@
           <button class="theme-toggle" :aria-pressed="store.themePreference === 'light'" @click="store.setThemePreference('light')"><Icon icon="mdi:weather-sunny" />浅色</button>
         </div>
       </div>
+      <div class="setting-row">
+        <div class="setting-label">
+          <Icon icon="mdi:view-agenda" class="setting-icon" />
+          卡片大小
+        </div>
+        <div class="theme-options" role="group" aria-label="卡片大小">
+          <button class="theme-toggle" :aria-pressed="store.cardSize === 'compact'" @click="store.setCardSize('compact')">紧凑</button>
+          <button class="theme-toggle" :aria-pressed="store.cardSize === 'standard'" @click="store.setCardSize('standard')">标准</button>
+          <button class="theme-toggle" :aria-pressed="store.cardSize === 'large'" @click="store.setCardSize('large')">大</button>
+        </div>
+      </div>
       <div class="accent-setting">
         <h3 class="accent-title"><Icon icon="mdi:palette-outline" aria-hidden="true" />主题色</h3>
         <p class="accent-hint">选择按钮、选中状态和进度条的强调色，支持预设颜色或自定义色值。</p>

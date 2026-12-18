@@ -977,6 +977,17 @@
   }
 }
 
+/* 卡片大小档位的硬约束：≤900px（手机/竖屏平板）歌单卡片网格一行最多 3 列，
+   任何档位一致（档位只影响封面尺寸，见 global.scss 的 --playlist-cover-size）。
+   上面 769–1024 的平板规则给的是 4 列，这里用更窄的 media + 同 !important
+   在其后源序把 playlist-grid 在 769–900 段收回 3 列；daily-grid 不在范围内，
+   维持 4 列。≤768 仍是既有的 2 列收口（本文件前部），≤380 是 1 列。 */
+@media (min-width: 769px) and (max-width: 900px) {
+  .playlist-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  }
+}
+
 @media (max-width: 380px) {
   :root {
     --navbar-height: 52px;
