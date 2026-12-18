@@ -474,6 +474,9 @@ export class RadioProvider implements MusicProvider {
           url: res.url,
           ...(res.headers ? { headers: res.headers } : {}),
           ...(res.bypassProxy ? { bypassProxy: true } : {}),
+          // 【本地新增】YouTube 直播解析带 requireProxy：拉流必须经代理
+          // （applyStreamProxy 挂 youtubeProxy，回退 radioProxy）。
+          ...(res.requireProxy ? { requireProxy: true } : {}),
           ...(res.biliLiveRoomId ? { biliLiveRoomId: res.biliLiveRoomId } : {}),
         };
       }

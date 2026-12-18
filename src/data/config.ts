@@ -265,6 +265,31 @@ export interface BotConfig {
    * 空串（默认）= 直连。只接受 http(s):// URL，别的（socks 等）按没配处理。
    */
   radioProxy: string;
+  /**
+   * 【本地新增，非上游】YouTube 专用出站代理，例如 `http://127.0.0.1:7897`。
+   *
+   * 只管 YouTube 这一路：yt-dlp 子进程（搜索 / 取流 / 直播解析）的
+   * HTTP(S)_PROXY 环境变量，以及 youtube 平台播放流（googlevideo.com）
+   * 拉取时的 ffmpeg 子进程代理。境内直连 YouTube 不可达，必须经代理出口。
+   *
+   * 网易云 / QQ / 酷狗 / B站 一律不受影响——它们对境外出口做地区判断，
+   * 走代理反而放不出歌（systemd unit 故意不设全局 HTTP_PROXY 正是此因）。
+   *
+   * 空串（默认）= 行为与没有这个字段时完全一致（yt-dlp 继承进程环境，
+   * 拉流直连）。只接受 http(s):// URL，别的（socks 等）按没配处理。
+   * YouTube 直播解析在本字段为空时回退 radioProxy（保持旧行为可用）。
+   */
+  youtubeProxy: string;
+  /**
+   * 【本地新增，非上游】YouTube cookie 文件路径（Netscape 格式，yt-dlp
+   * `--cookies` 原生可读），例如 `data/cookies/youtube.txt`。非空且文件
+   * 存在时，所有 yt-dlp 调用追加 `--cookies <路径>`——出口 IP 被 YouTube
+   * 风控（"Sign in to confirm you are not a bot"）时用于带上登录态。
+   *
+   * cookie 文件属于凭据：只存路径进 config，内容绝不进日志 / 错误信息 /
+   * 仓库（data/ 已 gitignore）。空串（默认）= 不传 --cookies，行为不变。
+   */
+  youtubeCookies: string;
 }
 
 export function getDefaultConfig(): BotConfig {
@@ -343,6 +368,8 @@ export function getDefaultConfig(): BotConfig {
     enabledProviders: ["netease", "qq", "bilibili", "youtube", "kugou"],
     defaultPlatform: null,
     radioProxy: "",
+    youtubeProxy: "",
+    youtubeCookies: "",
   };
 }
 
@@ -501,6 +528,13 @@ export function loadConfig(path: string): BotConfig {
     // 一律回落直连，别让手改坏的 config.json 把电台整路打死。
     const radioProxy = normalizeProxyUrl(partial.radioProxy);
 
+    // 【本地新增】YouTube 专用代理：与 radioProxy 同口径（只留合法 http(s) URL）。
+    // cookie 只存路径字符串（trim 后），非字符串回落空串——路径存在性由使用方
+    // （yt-dlp 调用处）在运行时判断，这里不碰文件系统。
+    const youtubeProxy = normalizeProxyUrl(partial.youtubeProxy);
+    const youtubeCookies =
+      typeof partial.youtubeCookies === "string" ? partial.youtubeCookies.trim() : "";
+
     // WebUI bind address. Missing key (every existing config.json) and any
     // non-string / blank value fall back to the loopback default — a hand-edited
     // `null` or `3000` must never make the server bind to something unexpected.
@@ -631,6 +665,8 @@ export function loadConfig(path: string): BotConfig {
       audioQuality,
       enabledProviders,
       radioProxy,
+      youtubeProxy,
+      youtubeCookies,
       savedQueuesEnabled,
       perUserMusicAccounts,
       playKeepsQueue,

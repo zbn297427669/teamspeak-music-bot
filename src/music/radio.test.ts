@@ -451,6 +451,30 @@ describe("RadioProvider live-station resolution dispatch", () => {
     expect(fetchImpl).not.toHaveBeenCalled(); // directory never touched for a live station
   });
 
+  it("propagates requireProxy from a YouTube live resolution (拉流必走代理)", async () => {
+    const resolver = fakeResolver({
+      matches: vi.fn((url: string) => url.includes("youtube.com")),
+      resolve: vi.fn(async () => ({
+        url: "https://manifest.googlevideo.com/audio-high",
+        headers: { "User-Agent": "Mozilla/5.0" },
+        requireProxy: true,
+      })),
+    });
+    const p = new RadioProvider({
+      logger,
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+      localStations: biliSource([
+        { id: "yt-1", name: "YouTube 直播", url: "https://www.youtube.com/watch?v=abc", group: "YouTube直播" },
+      ]),
+      liveResolvers: [resolver],
+    });
+    expect(await p.getSongUrl("yt-1")).toEqual({
+      url: "https://manifest.googlevideo.com/audio-high",
+      headers: { "User-Agent": "Mozilla/5.0" },
+      requireProxy: true,
+    });
+  });
+
   it("propagates notLive as a terminal, non-failure result", async () => {
     const p = new RadioProvider({
       logger,

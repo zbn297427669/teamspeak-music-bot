@@ -836,6 +836,73 @@ describe("radioProxy config", () => {
   });
 });
 
+// 【本地新增】YouTube 源配置（config.youtubeProxy / config.youtubeCookies）。
+// youtubeProxy 与 radioProxy 同口径；youtubeCookies 只存路径字符串，
+// 文件存在性由使用方运行时判断，loadConfig 不碰文件系统。
+describe("youtubeProxy / youtubeCookies config", () => {
+  function loadYouTubeFields(raw: unknown) {
+    const dir = mkdtempSync(join(tmpdir(), "tsmb-cfg-"));
+    const p = join(dir, "config.json");
+    writeFileSync(p, JSON.stringify(raw));
+    try {
+      const c = loadConfig(p);
+      return { youtubeProxy: c.youtubeProxy, youtubeCookies: c.youtubeCookies };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("缺省都是空串（行为与没有这两个字段时完全一致）", () => {
+    expect(loadYouTubeFields({})).toEqual({ youtubeProxy: "", youtubeCookies: "" });
+    const defaults = getDefaultConfig();
+    expect(defaults.youtubeProxy).toBe("");
+    expect(defaults.youtubeCookies).toBe("");
+  });
+
+  it("youtubeProxy 只留合法 http(s) URL，顺手去掉首尾空格", () => {
+    expect(loadYouTubeFields({ youtubeProxy: "http://127.0.0.1:7897" }).youtubeProxy)
+      .toBe("http://127.0.0.1:7897");
+    expect(loadYouTubeFields({ youtubeProxy: "  http://gw:3128  " }).youtubeProxy)
+      .toBe("http://gw:3128");
+  });
+
+  it("youtubeProxy 的 socks / 乱码 / 非字符串一律回落直连", () => {
+    expect(loadYouTubeFields({ youtubeProxy: "socks5://127.0.0.1:1080" }).youtubeProxy).toBe("");
+    expect(loadYouTubeFields({ youtubeProxy: "不是地址" }).youtubeProxy).toBe("");
+    expect(loadYouTubeFields({ youtubeProxy: 7897 }).youtubeProxy).toBe("");
+    expect(loadYouTubeFields({ youtubeProxy: null }).youtubeProxy).toBe("");
+  });
+
+  it("youtubeCookies 保留去空格后的路径字符串，非字符串回落空串", () => {
+    expect(loadYouTubeFields({ youtubeCookies: "data/cookies/youtube.txt" }).youtubeCookies)
+      .toBe("data/cookies/youtube.txt");
+    expect(loadYouTubeFields({ youtubeCookies: "  /srv/yt.txt  " }).youtubeCookies)
+      .toBe("/srv/yt.txt");
+    expect(loadYouTubeFields({ youtubeCookies: 42 }).youtubeCookies).toBe("");
+    expect(loadYouTubeFields({ youtubeCookies: null }).youtubeCookies).toBe("");
+  });
+
+  it("两个字段互不影响，也不影响 radioProxy", () => {
+    const got = loadYouTubeFields({
+      youtubeProxy: "http://127.0.0.1:7897",
+      youtubeCookies: "data/cookies/youtube.txt",
+      radioProxy: "http://127.0.0.1:7898",
+    });
+    expect(got).toEqual({
+      youtubeProxy: "http://127.0.0.1:7897",
+      youtubeCookies: "data/cookies/youtube.txt",
+    });
+    const dir = mkdtempSync(join(tmpdir(), "tsmb-cfg-"));
+    const p = join(dir, "config.json");
+    writeFileSync(p, JSON.stringify({ youtubeProxy: "http://127.0.0.1:7897" }));
+    try {
+      expect(loadConfig(p).radioProxy).toBe("");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 // 占用忽略名单（config.ignoreClientsForOccupancy）：旧 config.json 没有该
 // 字段时兼容为 []；非法形状回落默认；数组内只保留去空格后的非空字符串。
 describe("ignoreClientsForOccupancy config", () => {

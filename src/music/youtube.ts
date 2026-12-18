@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { normalizeProxyUrl } from "../net/proxy.js";
 import type { Logger } from "../logger.js";
 import type {
   MusicProvider,
@@ -76,13 +77,60 @@ export function resetYtDlpAvailabilityCache(): void {
   pendingCheck = null;
 }
 
+// ---------------------------------------------------------------------------
+// 【本地新增】YouTube 源配置：yt-dlp 子进程专用代理 + cookie 文件（非上游）。
+//
+// 为什么是模块级而不是构造参数：YouTubeProvider 在 BotManager 里无参构造，
+// 而代理 / cookie 来自启动时的 config.json（index.ts loadConfig 之后注入）。
+// 只影响本模块起的 yt-dlp 子进程——网易云 / QQ / 酷狗 / B站 的路径一个字节
+// 都不碰（systemd unit 故意不设全局 HTTP_PROXY，国内平台对境外出口做地区
+// 判断，挂代理反而放不出歌）。
+// ---------------------------------------------------------------------------
+
+/** 已校验的 YouTube 出站代理（normalizeProxyUrl 口径：http(s):// URL 或空）。 */
+let ytProxy = "";
+/** Netscape 格式 cookie 文件路径（只存路径；内容绝不进日志 / 错误信息）。 */
+let ytCookiesPath = "";
+
+/** 启动时注入（index.ts 在 loadConfig 后调用）。空/非法值 = 没配 = 行为不变。 */
+export function configureYouTubeSource(opts: { proxy?: unknown; cookiesPath?: unknown }): void {
+  if (opts.proxy !== undefined) ytProxy = normalizeProxyUrl(opts.proxy);
+  if (opts.cookiesPath !== undefined) {
+    ytCookiesPath = typeof opts.cookiesPath === "string" ? opts.cookiesPath.trim() : "";
+  }
+}
+
+/** 清空配置（测试隔离用）。 */
+export function resetYouTubeSourceConfig(): void {
+  ytProxy = "";
+  ytCookiesPath = "";
+}
+
+/**
+ * --cookies 参数：youtubeCookies 非空且文件存在时追加到每条 yt-dlp 命令。
+ * 文件缺失（还没放 cookie / 路径写错）时静默不加——yt-dlp 不带 cookie 照跑，
+ * 由 YouTube 风控决定放不放行。绝不打印 cookie 内容，只可能出现路径。
+ */
+function ytCookieArgs(): string[] {
+  if (!ytCookiesPath || !existsSync(ytCookiesPath)) return [];
+  return ["--cookies", ytCookiesPath];
+}
+
+/** 给 env 副本注入代理变量（yt-dlp 原生认这四个；只改副本，不动 process.env）。 */
+function applyYtProxyEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (ytProxy) {
+    env.HTTP_PROXY = ytProxy;
+    env.HTTPS_PROXY = ytProxy;
+    env.http_proxy = ytProxy;
+    env.https_proxy = ytProxy;
+  }
+  return env;
+}
+
 async function runYtDlp(args: string[], timeoutMs = 30_000): Promise<string> {
   const binary = findYtDlp();
-  const env = { ...process.env };
-  if (process.env.HTTPS_PROXY || process.env.HTTP_PROXY) {
-    // yt-dlp respects these env vars natively
-  }
-  const { stdout } = await execFileAsync(binary, args, {
+  const env = applyYtProxyEnv({ ...process.env });
+  const { stdout } = await execFileAsync(binary, [...args, ...ytCookieArgs()], {
     timeout: timeoutMs,
     env,
     maxBuffer: 10 * 1024 * 1024,
@@ -157,7 +205,10 @@ export class YouTubeProvider implements MusicProvider {
         "--quiet",
       ], 45_000);
       const audioUrl = raw.trim().split("\n")[0];
-      return audioUrl ? { url: audioUrl } : null;
+      // requireProxy：googlevideo.com 境内直连不可达，拉流子进程必须走代理
+      // （applyStreamProxy 挂 config.youtubeProxy，未配置回退 radioProxy，
+      // 两者都空 = 直连，与历史行为一致）。
+      return audioUrl ? { url: audioUrl, requireProxy: true } : null;
     } catch {
       return null;
     }
@@ -254,8 +305,10 @@ export class YouTubeProvider implements MusicProvider {
  *
  * 与 B站的关键差异：
  *  - **必须走代理**：YouTube 在本地网络直连不可达。解析（yt-dlp 子进程）用
- *    HTTP(S)_PROXY 环境变量（yt-dlp 原生支持），拉流复用电台台的
- *    config.radioProxy → ffmpeg 子进程代理（applyStreamProxy 语义），两路同一来源。
+ *    HTTP(S)_PROXY 环境变量（yt-dlp 原生支持）；代理来源优先级由构造方
+ *    （index.ts）决定：config.youtubeProxy（YouTube 专用）> config.radioProxy
+ *    （电台复用，保持旧行为可用）。拉流侧解析结果带 requireProxy，
+ *    applyStreamProxy 按同一优先级挂 ffmpeg 子进程代理，两路同一来源。
  *  - **单通道**：只有 yt-dlp 一条解析路。瞬时失败（代理抖动/超时）有界重试一次
  *    （YT_LIVE_RETRY_DELAY_MS 后），仍失败按 noRetry 终态交还——重连路径上
  *    reconnectLiveStream 还有自己的有界重拨（MAX_LIVE_RECONNECTS）。
@@ -315,8 +368,9 @@ export interface YtLiveRunner {
 export interface YouTubeLiveResolverOptions {
   logger: Logger;
   /**
-   * 出站代理（config.radioProxy 原样透传，config 已 normalizeProxyUrl 校验）。
-   * YouTube 境内直连不可达：为空时 yt-dlp 只能直连（多半失败，错误里会提示）。
+   * 出站代理（index.ts 按优先级传入：config.youtubeProxy > config.radioProxy，
+   * config 已 normalizeProxyUrl 校验）。YouTube 境内直连不可达：为空时
+   * yt-dlp 只能直连（多半失败，错误里会提示）。
    */
   proxy?: string | null;
   /** yt-dlp 运行器注入（测试不起子进程）。 */
@@ -458,6 +512,10 @@ export class YouTubeLiveResolver implements LiveStationResolver {
           return {
             url: outcome.url,
             ...(Object.keys(outcome.headers).length > 0 ? { headers: outcome.headers } : {}),
+            // YouTube 直播流同样必须经代理拉取：RadioProvider 透传到
+            // SongUrlResult.requireProxy，applyStreamProxy 挂 youtubeProxy
+            // （未配置回退 radioProxy——即本构造方传入的同一优先级）。
+            requireProxy: true,
           };
         case "notLive":
           return { notLive: true };
@@ -473,14 +531,16 @@ export class YouTubeLiveResolver implements LiveStationResolver {
         await this.sleep(YT_LIVE_RETRY_DELAY_MS);
       }
     }
-    const hint = this.proxy ? "" : "（未配置电台代理 radioProxy，直连 YouTube 通常不可达）";
+    const hint = this.proxy ? "" : "（未配置 YouTube/电台代理，直连 YouTube 通常不可达）";
     return { error: `${lastError || "yt-dlp 解析失败"}${hint}` };
   }
 
   private async resolveOnce(url: string): Promise<YtLiveOutcome> {
     let result: Awaited<ReturnType<YtLiveRunner>>;
     try {
-      result = await this.runner([url, "-J", "--no-warnings", "--quiet"], {
+      // cookie 支持覆盖所有 yt-dlp 调用（含直播解析）：配置非空且文件存在
+      // 才追加 --cookies；未配置时参数与历史完全一致。
+      result = await this.runner([url, "-J", "--no-warnings", "--quiet", ...ytCookieArgs()], {
         env: this.env(),
         timeoutMs: YT_LIVE_TIMEOUT_MS,
       });

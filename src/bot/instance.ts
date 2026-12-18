@@ -268,9 +268,11 @@ async function sendTextReply(
 /**
  * 【本地新增】按曲目决定这一路的 ffmpeg 子进程走不走出站代理（`config.radioProxy`）。
  *
- * 只有网络电台走代理：直播流大多在境外。国内音源必须显式清空——代理是给子进程的
+ * 只有网络电台与 YouTube 走代理：直播流大多在境外，YouTube 的
+ * googlevideo.com 境内直连不可达。国内音源必须显式清空——代理是给子进程的
  * 环境变量，留着会让下一首网易云/QQ 的歌也从境外出去，那边按出口 IP 判地区，
- * 直接放不出。
+ * 直接放不出。（【本地新增】YouTube 源解析结果带 requireProxy，挂
+ * config.youtubeProxy，未配置回退 radioProxy。）
  *
  * 写成模块函数而不是私有方法：本仓库不少测试是按字段拼的假 BotInstance（原型方法
  * 逐个 bind），私有方法在那些对象上根本不存在。同理 player 也常是只带几个方法的
@@ -280,13 +282,23 @@ async function sendTextReply(
 function applyStreamProxy(
   player: Pick<AudioPlayer, "setStreamProxy">,
   song: QueuedSong,
-  config?: { radioProxy?: string },
-  /** 解析器标记的「强制直连」（B站直播是国内源，走代理会失败/变慢）。 */
-  bypassProxy?: boolean,
+  config?: { radioProxy?: string; youtubeProxy?: string },
+  /** 解析器标记：bypassProxy=强制直连（国内源）；requireProxy=强制走代理
+   *  （【本地新增】YouTube 流，googlevideo.com 境内直连不可达）。
+   *  两者互斥，同时出现时 bypassProxy 优先（直连更保守）。 */
+  marks?: { bypassProxy?: boolean; requireProxy?: boolean },
 ): void {
   // 国内直播源：即使它是 radio/live 台、即使配了代理，也强制直连。
-  if (bypassProxy) {
+  if (marks?.bypassProxy) {
     player.setStreamProxy?.(null);
+    return;
+  }
+  // 【本地新增】YouTube 源：必须经代理。优先专用 youtubeProxy；未配置时回退
+  // radioProxy——YouTube 直播旧行为就是经 radioProxy 拉流，回退保持其可用；
+  // 两者都空则直连（与没有这个标记时的行为一致，国内平台不受影响）。
+  if (marks?.requireProxy) {
+    const proxy = (config?.youtubeProxy || "").trim() || (config?.radioProxy || "").trim();
+    player.setStreamProxy?.(proxy || null);
     return;
   }
   const isRadio = song.live === true || song.platform === "radio";
@@ -1792,8 +1804,12 @@ export class BotInstance extends EventEmitter {
         // skips EOF detection, seeking and seek-style resume.
         const isLive = song.live === true || song.platform === "radio";
         this.effectiveDuration = isLive ? 0 : (result.trialDuration ?? song.duration);
-        // B站直播等国内源标记 bypassProxy：拉流子进程强制直连。
-        applyStreamProxy(this.player, song, this.config, result.bypassProxy);
+        // B站直播等国内源标记 bypassProxy：拉流子进程强制直连；
+        // YouTube 源标记 requireProxy：拉流子进程必走代理（youtubeProxy）。
+        applyStreamProxy(this.player, song, this.config, {
+          bypassProxy: result.bypassProxy,
+          requireProxy: result.requireProxy,
+        });
         // 直播 CDN 要求的请求头（UA/Referer/buvid3）随解析结果带给 ffmpeg；
         // 每首起播前都先设/清一次，避免上一首直播的头残留到这首上。
         this.player.setStreamHeaders?.(result.headers ?? null);
@@ -1996,7 +2012,11 @@ export class BotInstance extends EventEmitter {
           state.attempts++;
           song.url = result.url;
           if (playback) playback.url = result.url;
-          applyStreamProxy(this.player, song, this.config);
+          // 断流恢复重解析：YouTube 源的 fresh 结果同样带 requireProxy，
+          // 必须随新 URL 一起挂上代理（其余平台行为不变，不传 bypassProxy）。
+          applyStreamProxy(this.player, song, this.config, {
+            requireProxy: result.requireProxy,
+          });
           this.player.setStreamHeaders?.(null);
           this.player.play(result.url, position, duration);
           state.session = this.player.getPlaybackSessionId();
@@ -2132,6 +2152,7 @@ export class BotInstance extends EventEmitter {
       // 立即放弃重连，不再烧预算。
       let freshHeaders: Record<string, string> | undefined;
       let freshBypass: boolean | undefined;
+      let freshRequire: boolean | undefined;
       let gaveUpReason: "not-live" | "resolve-failed" | null = null;
       try {
         const fresh = await this.getProviderFor(song.platform).getSongUrl(song.id);
@@ -2145,6 +2166,7 @@ export class BotInstance extends EventEmitter {
           url = fresh.url;
           freshHeaders = fresh.headers;
           freshBypass = fresh.bypassProxy;
+          freshRequire = fresh.requireProxy;
         }
       } catch {
         // Keep the last known URL; the directory or mirror may be down while
@@ -2177,7 +2199,10 @@ export class BotInstance extends EventEmitter {
         "Live stream dropped — reconnecting",
       );
       this.effectiveDuration = 0;
-      applyStreamProxy(this.player, song, this.config, freshBypass);
+      applyStreamProxy(this.player, song, this.config, {
+        bypassProxy: freshBypass,
+        requireProxy: freshRequire,
+      });
       // 重解析拿到新头就更新；解析失败沿用旧 URL 时保留旧头（同一首直播）。
       if (freshHeaders) this.player.setStreamHeaders?.(freshHeaders);
       this.player.play(url, 0, 0, true);
