@@ -6,8 +6,11 @@ import { installApiClient } from './api/http.js';
 import './styles/global.scss';
 import './styles/mobile.scss';
 import { applyDocumentTheme, readThemePreference, resolveTheme } from './styles/theme.js';
+import { applyDocumentCardSize, readCardSize } from './styles/cardSize.js';
 
 applyDocumentTheme(resolveTheme(readThemePreference()));
+// 卡片大小档位与主题同款：挂载前先写根节点 data-card-size，网格不闪。
+applyDocumentCardSize(readCardSize());
 installApiClient();
 
 const app = createApp(App);

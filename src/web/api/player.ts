@@ -11,6 +11,7 @@ import { parseCommand } from "../../bot/commands.js";
 import { requireBotAccess } from "../middleware/requirePermission.js";
 import { authorize } from "../middleware/authorize.js";
 import { resolveProviderForRequest } from "./provider-scope.js";
+import { resolveImportPlaylist } from "./import-playlist.js";
 
 /** Hard cap on how many tracks one "播放全部" request may queue — a safety net
  *  against a pathological catalogue (and against an upstream paging bug). */
@@ -458,6 +459,111 @@ export function createPlayerRouter(
     } catch (err) {
       const error = musicRequestError(err);
       logger.error({ err: error }, "Play playlist failed");
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  /**
+   * 【本地新增】导入歌单——解析用户粘贴的歌单链接并展开成预览列表
+   * （音乐库页「导入歌单」弹窗第一步）。鉴权与 play-playlist 同口径
+   * （player.control + guest playCollection）。
+   *
+   * 安全红线在 import-playlist.ts 里：只认 parsePlaylistRef 白名单平台的
+   * 链接、绝不抓取用户给的原始 URL（无 SSRF）；错误信息不回显链接之外的
+   * 内容，上游异常只写日志。
+   */
+  router.post("/:botId/import-playlist/resolve", authorize({ capability: "player.control", guestFlag: "playCollection" }), async (req, res) => {
+    try {
+      const bot = (req as any).bot;
+      const result = await resolveImportPlaylist(req.body?.url, {
+        providerFor: (platform) => scopedProvider(req, bot, platform),
+        isPlatformEnabled: (platform) => {
+          try {
+            bot.assertProviderEnabled(platform);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        onExpansionError: (err, platform, playlistId) => {
+          logger.error({ err, platform, playlistId }, "import-playlist expansion failed");
+        },
+      });
+      if (!result.ok) {
+        // 用户可纠正的失败（链接不识别 / YTM 原生 / 未启用 / 展开为空）：
+        // 200 + ok:false，弹窗直接展示 message（与 play-playlist 的空歌单同口径）。
+        res.json({ ok: false, message: result.message });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      const error = musicRequestError(err);
+      logger.error({ err: error }, "import-playlist resolve failed");
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  /**
+   * 【本地新增】把整份歌单追加到队列末尾（导入歌单弹窗的「追加到队列」）。
+   * 没有现成的批量追加端点（playJellyfinGenre 的注释也确认过），新增一条；
+   * 鉴权与 play-playlist 同口径（owner 拍板）。展开、QQ 房间过滤、请求人
+   * 记录照抄 play-playlist；队列为空时立即起播第一首新追加的歌——与
+   * add-song / add-by-id 的追加语义一致。
+   */
+  router.post("/:botId/add-playlist", authorize({ capability: "player.control", guestFlag: "playCollection" }), async (req, res) => {
+    try {
+      const bot = (req as any).bot;
+      const { playlistId, platform } = req.body ?? {};
+      if (isLocalAudioDisabled(bot, platform)) {
+        rejectDisabledLocalAudio(res);
+        return;
+      }
+      const provider = scopedProvider(req, bot, platform);
+
+      const songs = await provider.getPlaylistSongs(playlistId);
+      if (songs.length === 0) {
+        res.json({ ok: false, message: "Playlist is empty" });
+        return;
+      }
+
+      const totalCount = songs.length;
+      const queueable = await filterCollectionForRoom(bot, provider.platform, songs);
+      if (queueable.length === 0) {
+        res.json({ ok: false, message: `歌单 ${totalCount} 首歌曲均无法播放` });
+        return;
+      }
+
+      const body = await bot.runExclusive(async () => {
+        const queue = bot.getQueueManager();
+        const wasIdle = bot.getPlayer().getState() === "idle";
+        const startIndex = queue.size();
+        for (const song of queueable) {
+          queue.add({ ...song, platform: provider.platform, requestedBy: requesterName(req) });
+        }
+        bot.emit("stateChange");
+
+        const loaded = queueable.length < totalCount
+          ? `已追加 ${queueable.length}/${totalCount} 首`
+          : `已追加 ${queueable.length} 首`;
+
+        if (!wasIdle) return { ok: true, message: `${loaded}到队列末尾` };
+
+        // 队列空闲：起播第一首新追加的歌（add-song 同口径；random 模式不改——
+        // 追加语义下用户挑的就是这份列表的顺序）。
+        const added = queue.playAt(startIndex);
+        if (!added) return { ok: true, message: `${loaded}到队列末尾` };
+        bot.getPlayer().resetFailures();
+        let reason: string | undefined;
+        const ok = await bot.resolveAndPlay(added, (failure: PlayFailure) => { reason = failure.message; });
+        bot.emit("stateChange");
+        return ok
+          ? { ok: true, message: `${loaded}，正在播放：${added.name}` }
+          : { ok: false, message: `${loaded}到队列末尾，但无法开始播放${reason ? `：${reason}` : "。"}` };
+      });
+      res.json(body);
+    } catch (err) {
+      const error = musicRequestError(err);
+      logger.error({ err: error }, "add-playlist failed");
       res.status(500).json({ error: error.message });
     }
   });

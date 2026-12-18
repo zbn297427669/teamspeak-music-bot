@@ -1,17 +1,37 @@
 <template>
   <div class="library-page">
-    <h1 class="page-title">音乐库</h1>
+    <div class="page-header">
+      <h1 class="page-title">音乐库</h1>
+      <button v-if="canImport" class="import-btn" @click="importModalOpen = true">
+        <Icon icon="mdi:playlist-import" />
+        导入歌单
+      </button>
+    </div>
+
+    <!-- 手机（≤900px）吸顶平台标签条：与 Navbar 的平台选择共用同一 store 状态，双向同步 -->
+    <div v-if="platformTabOptions.length > 1" class="platform-tabs">
+      <button
+        v-for="opt in platformTabOptions"
+        :key="opt"
+        type="button"
+        class="platform-tab"
+        :class="{ active: opt === effectivePlatformFilter }"
+        @click="store.setPlatformFilter(opt)"
+      >
+        {{ PLATFORM_FILTER_LABELS[opt] }}
+      </button>
+    </div>
 
     <!-- 我的收藏 -->
-    <section class="section" v-if="store.favoritedPlaylists.length > 0">
+    <section class="section" v-if="visibleFavorites.length > 0">
       <h2 class="section-title">
         <Icon icon="mdi:heart" style="color: var(--color-primary)" />
         我的收藏
-        <span class="section-count">{{ store.favoritedPlaylists.length }}</span>
+        <span class="section-count">{{ visibleFavorites.length }}</span>
       </h2>
       <div class="playlist-grid">
         <RouterLink
-          v-for="fav in store.favoritedPlaylists"
+          v-for="fav in visibleFavorites"
           :key="fav.id"
           :to="`/playlist/${fav.playlistId}?platform=${fav.platform}`"
           class="playlist-card hover-scale"
@@ -67,6 +87,9 @@
       <Icon icon="mdi:music-box-outline" class="empty-icon" />
       <div>登录网易云或QQ音乐后，这里将显示你的歌单和播放记录</div>
     </div>
+
+    <!-- 导入歌单弹窗（粘贴链接 → 预览 → 立即播放 / 追加到队列 / 收藏） -->
+    <ImportPlaylistModal v-if="importModalOpen" @close="importModalOpen = false" />
   </div>
 </template>
 
@@ -77,14 +100,34 @@ import { Icon } from '@iconify/vue';
 import axios from 'axios';
 import { usePlayerStore, type Song, type Source } from '../stores/player.js';
 import { loadTabSource, saveTabSource } from '../stores/sourceTabs.js';
+import {
+  PLATFORM_FILTER_LABELS,
+  filterByPlatform,
+  platformFilterOptions,
+  resolvePlatformFilter,
+} from '../stores/platformFilter.js';
+import { useSession } from '../composables/useSession.js';
 import CoverArt from '../components/CoverArt.vue';
 import SongCard from '../components/SongCard.vue';
 import SourceTabs from '../components/SourceTabs.vue';
+import ImportPlaylistModal from '../components/ImportPlaylistModal.vue';
 
 const store = usePlayerStore();
+const { can, guestCan } = useSession();
 
 const history = ref<Song[]>([]);
 const historyLoading = ref(true);
+
+// 导入歌单：与后端 resolve / add-playlist 同口径的权限（player.control + guest playCollection）。
+const canImport = computed(() => can('player.control') || guestCan('playCollection'));
+const importModalOpen = ref(false);
+
+// 平台筛选：选项 = 全部 + enabledProviders 里有的平台；持久化的选择若指向
+// 已停用平台，按「全部」处理（resolvePlatformFilter）。
+const platformTabOptions = computed(() => platformFilterOptions(store.enabledProviders));
+const effectivePlatformFilter = computed(() =>
+  resolvePlatformFilter(store.platformFilter, store.enabledProviders)
+);
 
 const userAvailable = computed<Source[]>(() => store.availableSources);
 
@@ -97,7 +140,14 @@ const userSourceSafe = computed<Source>(() =>
     : userAvailable.value[0] ?? 'netease'
 );
 
-const currentUserPlaylists = computed(() => store.userPlaylists[userSourceSafe.value] ?? []);
+// 「我的收藏」「我的歌单」按所选平台过滤（全部 = 现状不过滤）；
+// 最近播放 / 其他 section 不受影响。
+const visibleFavorites = computed(() =>
+  filterByPlatform(store.favoritedPlaylists, effectivePlatformFilter.value)
+);
+const currentUserPlaylists = computed(() =>
+  filterByPlatform(store.userPlaylists[userSourceSafe.value] ?? [], effectivePlatformFilter.value)
+);
 
 onMounted(async () => {
   if (!store.activeBotId) {
@@ -120,10 +170,91 @@ onMounted(async () => {
 </script>
 
 <style lang="scss" scoped>
+.page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 24px;
+
+  .page-title {
+    margin-bottom: 0;
+  }
+}
+
 .page-title {
   font-size: var(--fs-hero);
   font-weight: var(--fw-bold);
   margin-bottom: 24px;
+}
+
+.import-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  min-height: 36px;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semi);
+  color: var(--color-on-primary);
+  background: var(--color-primary);
+  border-radius: var(--radius-md);
+  white-space: nowrap;
+  transition: filter var(--transition-fast);
+
+  &:hover {
+    filter: brightness(1.08);
+  }
+
+  @media (max-width: 768px) {
+    padding: 6px 12px;
+    min-height: 32px;
+    font-size: var(--fs-xs);
+  }
+}
+
+/* 手机吸顶平台标签条（≤900px）：与 Navbar 平台选择同一 store 状态。
+   top 跟 --navbar-height（各断点已被 mobile.scss 收好：56/58/52）。 */
+.platform-tabs {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .platform-tabs {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding: 8px 0;
+    margin-bottom: 12px;
+    position: sticky;
+    top: var(--navbar-height);
+    z-index: 90;
+    background: var(--bg-primary);
+    scrollbar-width: none;
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
+  }
+
+  .platform-tab {
+    padding: 6px 12px;
+    min-height: 32px;
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-medium);
+    color: var(--text-secondary);
+    background: var(--hover-bg);
+    border-radius: var(--radius-full);
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: color var(--transition-fast), background var(--transition-fast);
+
+    &.active {
+      color: var(--color-primary);
+      background: var(--color-primary-12);
+      font-weight: var(--fw-semi);
+    }
+  }
 }
 
 .section {
@@ -145,14 +276,8 @@ onMounted(async () => {
   color: var(--text-tertiary);
 }
 
-.playlist-grid {
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 24px;
-
-  @media (max-width: 1200px) { grid-template-columns: repeat(4, 1fr); }
-  @media (max-width: 900px) { grid-template-columns: repeat(3, 1fr); }
-}
+/* .playlist-grid 的列数/间距/封面尺寸统一在 global.scss（卡片大小档位 +
+   断点收口），这里不再各写各的。 */
 
 .playlist-card {
   cursor: pointer;

@@ -4,6 +4,8 @@ import { resolveScopedBot } from './scope.js';
 import { useSession } from '../composables/useSession.js';
 import { DEFAULT_ACCENT, normalizeAccent, readGuestAccent, saveGuestAccent } from '../styles/accent.js';
 import { applyDocumentTheme, observeSystemTheme, readThemePreference, resolveTheme, type ThemePreference } from '../styles/theme.js';
+import { applyDocumentCardSize, readCardSize, saveCardSize, type CardSize } from '../styles/cardSize.js';
+import { readPlatformFilter, savePlatformFilter, type PlatformFilter } from './platformFilter.js';
 
 export interface Song {
   id: string;
@@ -148,6 +150,11 @@ export const usePlayerStore = defineStore('player', {
     themePreference: readThemePreference(),
     theme: resolveTheme(readThemePreference()),
     accentColor: DEFAULT_ACCENT,
+
+    /** 全局平台筛选（音乐库「我的收藏 / 我的歌单」按平台过滤）。存法同 themePreference。 */
+    platformFilter: readPlatformFilter(),
+    /** 歌单卡片网格档位（紧凑 / 标准 / 大）。存法同 themePreference，根节点 data-card-size 驱动 CSS。 */
+    cardSize: readCardSize(),
 
     // Which sources the server has enabled (GET /api/music/providers) and the
     // configured default. Empty until fetched — sections stay hidden briefly.
@@ -381,6 +388,19 @@ export const usePlayerStore = defineStore('player', {
       const color = normalizeAccent(value);
       if (!color) return;
       this.accentColor = color;
+    },
+
+    /** 全局平台筛选：Navbar（桌面）与音乐库吸顶标签条（手机）共用同一状态。 */
+    setPlatformFilter(value: PlatformFilter) {
+      this.platformFilter = value;
+      savePlatformFilter(value);
+    },
+
+    /** 卡片大小档位：写根节点 data-card-size，global.scss 的网格变量跟着走。 */
+    setCardSize(size: CardSize) {
+      this.cardSize = size;
+      saveCardSize(size);
+      applyDocumentCardSize(size);
     },
 
     saveGuestAccentColor() {
@@ -618,6 +638,29 @@ export const usePlayerStore = defineStore('player', {
         // A 403 here means a guest lacks the "play entire collection" permission
         // (issue #103) — surface it instead of failing silently.
         this.notify(e?.response?.status === 403 ? '没有权限播放整个歌单' : '播放歌单失败', 'error');
+      }
+    },
+
+    /**
+     * 【本地】把整份歌单追加到队列末尾（导入歌单弹窗「追加到队列」）。
+     * 与 playPlaylist（替换队列开播）相对；队列空闲时后端会起播第一首
+     * 新追加的歌（add-song 同口径）。
+     */
+    async addPlaylistToQueue(playlistId: string, platform = 'netease') {
+      const botId = this.activeBotId;
+      if (!botId) return;
+      try {
+        const res = await axios.post(`/api/player/${botId}/add-playlist`, { playlistId, platform });
+        if (res.data?.message) {
+          this.notify(res.data.message, res.data.ok === false ? 'error' : 'info');
+        }
+        if (res.data?.ok === true) {
+          void this.syncElapsed(botId);
+          // 刷新队列侧栏，让新追加的曲目马上可见。
+          void this.fetchQueueForBot(botId);
+        }
+      } catch (e: any) {
+        this.notify(e?.response?.status === 403 ? '没有权限把整个歌单加入队列' : '追加歌单到队列失败', 'error');
       }
     },
 

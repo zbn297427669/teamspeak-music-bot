@@ -19,6 +19,33 @@
       >已存队列</RouterLink>
     </div>
 
+    <!-- 平台筛选（桌面）：选项 = 全部平台 + enabledProviders 里实际有的平台。
+         与音乐库页的吸顶标签条（手机）共用同一 store 状态，双向同步。 -->
+    <div v-if="platformOptions.length > 1" class="platform-filter" ref="platformFilterRef">
+      <button
+        class="platform-filter-btn"
+        :title="`平台筛选：${platformFilterLabel}`"
+        @click="platformOpen = !platformOpen"
+      >
+        <Icon icon="mdi:filter-variant" class="platform-filter-icon" />
+        <span class="platform-filter-name">{{ platformFilterLabel }}</span>
+        <Icon icon="mdi:chevron-down" class="platform-filter-chevron" :class="{ rotated: platformOpen }" />
+      </button>
+      <div v-if="platformOpen" class="platform-dropdown">
+        <div class="bot-dropdown-header">平台</div>
+        <button
+          v-for="opt in platformOptions"
+          :key="opt"
+          type="button"
+          class="platform-option"
+          :class="{ active: opt === resolvedPlatformFilter }"
+          @click="selectPlatform(opt)"
+        >
+          {{ PLATFORM_FILTER_LABELS[opt] }}
+        </button>
+      </div>
+    </div>
+
     <div class="nav-right">
       <!-- Scoped (dedicated link): static label locked to the one bot, no switching -->
       <div v-if="store.isScoped" class="bot-selector scoped" ref="selectorRef">
@@ -152,12 +179,33 @@ import { Icon } from '@iconify/vue';
 import { usePlayerStore } from '../stores/player.js';
 import { useSession } from '../composables/useSession.js';
 import { useAppVersion } from '../composables/useAppVersion.js';
+import {
+  PLATFORM_FILTER_LABELS,
+  platformFilterOptions,
+  resolvePlatformFilter,
+  type PlatformFilter,
+} from '../stores/platformFilter.js';
 
 const store = usePlayerStore();
 const session = useSession();
 const { display, detail } = useAppVersion();
 const { canControlBot } = session;
 const navRouter = useRouter();
+
+// 平台筛选（桌面下拉）。选项来自服务端 enabledProviders 门控；持久化的
+// 选择若指向已停用平台，展示与选中都按「全部」处理。
+const platformOpen = ref(false);
+const platformFilterRef = ref<HTMLElement | null>(null);
+const platformOptions = computed(() => platformFilterOptions(store.enabledProviders));
+const resolvedPlatformFilter = computed(() =>
+  resolvePlatformFilter(store.platformFilter, store.enabledProviders)
+);
+const platformFilterLabel = computed(() => PLATFORM_FILTER_LABELS[resolvedPlatformFilter.value]);
+
+function selectPlatform(opt: PlatformFilter) {
+  store.setPlatformFilter(opt);
+  platformOpen.value = false;
+}
 
 async function onLogout() {
   await session.logout();
@@ -296,6 +344,9 @@ function onClickOutside(e: MouseEvent) {
   if (selectorRef.value && !selectorRef.value.contains(e.target as Node)) {
     dropdownOpen.value = false;
   }
+  if (platformFilterRef.value && !platformFilterRef.value.contains(e.target as Node)) {
+    platformOpen.value = false;
+  }
 }
 
 onMounted(() => {
@@ -389,6 +440,91 @@ onUnmounted(() => {
 
   &:hover { opacity: 0.8; }
   &.active { opacity: 1; color: var(--color-primary); }
+}
+
+/* 平台筛选下拉（桌面）：手机上隐藏，改用音乐库页的吸顶标签条。 */
+.platform-filter {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-left: 24px;
+
+  @media (max-width: 768px) {
+    display: none;
+  }
+}
+
+.platform-filter-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  transition: color var(--transition-fast), background var(--transition-fast);
+
+  &:hover {
+    color: var(--text-primary);
+    background: var(--hover-bg);
+  }
+}
+
+.platform-filter-icon {
+  font-size: 16px;
+}
+
+.platform-filter-name {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.platform-filter-chevron {
+  font-size: 16px;
+  opacity: 0.6;
+  transition: transform 0.2s ease;
+
+  &.rotated {
+    transform: rotate(180deg);
+  }
+}
+
+.platform-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 160px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 6px;
+  box-shadow: var(--shadow-dropdown);
+  z-index: 200;
+}
+
+.platform-option {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  text-align: left;
+  transition: background var(--transition-fast);
+
+  &:hover {
+    background: var(--hover-bg);
+  }
+
+  &.active {
+    color: var(--color-primary);
+    background: var(--color-primary-12);
+    font-weight: 600;
+  }
 }
 
 .nav-right {

@@ -76,3 +76,55 @@ button {
     transform: scale(0.96);
   }
 }
+
+// ── 歌单卡片网格（playlist-grid）——唯一定义 ─────────────────────────────
+// 音乐库 / 发现页的同类网格共用这一段（各视图的 scoped 副本已删）。
+// 列数 / 间距 / 封面尺寸由根节点 data-card-size（设置 → 外观 → 卡片大小，
+// 见 styles/cardSize.ts）驱动；现有响应式断点保留——≤1200px 收口 4 列、
+// ≤900px 收口 3 列（3 列封顶是硬约束，任何档位一致，档位只影响封面尺寸）。
+// ≤768px 的流式封面与 2 列收口在 mobile.scss（!important），优先级更高。
+:root {
+  --playlist-grid-cols: 5;
+  --playlist-grid-gap: 24px;
+  --playlist-cover-size: 160px;
+}
+
+html[data-card-size='compact'] {
+  --playlist-grid-cols: 6;
+  --playlist-grid-gap: 16px;
+  --playlist-cover-size: 130px;
+}
+
+html[data-card-size='large'] {
+  --playlist-grid-cols: 4;
+  --playlist-grid-gap: 28px;
+  --playlist-cover-size: 200px;
+}
+
+.playlist-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--playlist-grid-cols, 5), minmax(0, 1fr));
+  gap: var(--playlist-grid-gap, 24px);
+}
+
+// 断点收口（档位叠加在其上：只改 >1200px 的列数与封面尺寸）。
+@media (max-width: 1200px) {
+  .playlist-grid { --playlist-grid-cols: 4; }
+}
+
+@media (max-width: 900px) {
+  .playlist-grid { --playlist-grid-cols: 3; }
+}
+
+// 封面跟随档位变量。CoverArt 的宽高是内联样式，必须 !important 压过——
+// 与 mobile.scss 对封面的覆盖手法一致；只在 >768px 生效，≤768px 的流式
+// 封面（width:100% + aspect-ratio）保持 mobile.scss 的既有行为。
+// max-width:100% 兜底：大封面在窄列里自动收小，不溢出。
+@media (min-width: 769px) {
+  .playlist-grid .cover-art {
+    width: var(--playlist-cover-size, 160px) !important;
+    max-width: 100% !important;
+    height: auto !important;
+    aspect-ratio: 1 / 1 !important;
+  }
+}

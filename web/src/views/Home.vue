@@ -623,16 +623,8 @@ onMounted(() => {
 }
 
 // Playlists grid (shared for 推荐歌单 and 我的歌单)
-.playlist-grid {
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 24px;
-
-  @media (max-width: 1200px) { grid-template-columns: repeat(4, 1fr); }
-  @media (max-width: 900px) { grid-template-columns: repeat(3, 1fr); }
-  @media (max-width: 768px) { grid-template-columns: repeat(3, 1fr); gap: 14px; }
-}
-
+// 列数/间距/封面尺寸统一在 global.scss（卡片大小档位 + 断点收口），
+// 这里不再各写各的。
 .playlist-card {
   cursor: pointer;
   display: block;
