@@ -41,17 +41,29 @@ const YT_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
  * 搜索结果条目 → 是否真视频。
  *
  * YTM 搜索页混着 playlist / album / artist 卡片和 RD 前缀的 mix 电台单，
- * 这些 browse 条目喂给播放器必然解析失败——在搜索层就丢掉。规则（任务口径）：
- *  1. RD 前缀（mix 电台单）一律丢弃——真实视频 ID 恰好以 RD 开头的概率
+ * 这些 browse 条目喂给播放器必然解析失败——在搜索层就丢掉。
+ *
+ * 真实条目形态（部署实测 2026-12-18，yt-dlp --flat-playlist --dump-json）：
+ * 真视频条目 `_type` 是 **"url"**（不是 "video"！），形如
+ * `{"title":…,"ie_key":"Youtube","id":"vpBYwcf1p9I","_type":"url","url":"https://music.youtube.com/watch?v=vpBYwcf1p9I"}`；
+ * 上一版按 `_type !== "video"` 一票否决把所有真视频全丢了（搜索恒空）。
+ *
+ * 规则（id 形态优先——YTM 的 browse 条目 id 都长于 11 位：VL 前缀歌单、
+ * OLAK5uy_ 前缀专辑、MPEm 前缀歌手等，11 位形态测试足以排除）：
+ *  1. id 必须匹配 11 位视频 ID 形态 ^[A-Za-z0-9_-]{11}$，否则丢弃；
+ *  2. RD 前缀（mix 电台单）一律丢弃——真实视频 ID 恰好以 RD 开头的概率
  *     极低，且丢了也只是少一首候选；
- *  2. `_type` 显式给出且不是 video（playlist/album/artist/channel…）丢弃；
- *  3. 其余条目里，`_type === "video"` 或 id 符合 11 位视频 ID 形态的保留。
+ *  3. `_type` 显式为 playlist/album/artist/channel 等非视频类型 → 丢弃；
+ *     undefined / "url" / "video" 放行。
  */
 export function isYtmusicVideoEntry(entry: YtDlpEntry): boolean {
   const id = typeof entry.id === "string" ? entry.id : "";
+  if (!YT_VIDEO_ID_RE.test(id)) return false;
   if (id.startsWith("RD")) return false;
-  if (entry._type && entry._type !== "video") return false;
-  return entry._type === "video" || YT_VIDEO_ID_RE.test(id);
+  if (entry._type !== undefined && entry._type !== "url" && entry._type !== "video") {
+    return false;
+  }
+  return true;
 }
 
 export class YtmusicProvider implements MusicProvider {
