@@ -82,9 +82,25 @@ function ndjson(entries: YtDlpEntry[]): string {
   return entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
 }
 
+/**
+ * 真实 YTM 搜索视频条目形态（部署实测 2026-12-18）：`_type` 是 **"url"**
+ * 而非 "video"，另带 ie_key 与 watch url。上一版过滤器按 `_type !== "video"`
+ * 一票否决，把这种真实条目全丢了（搜索恒空）——所有保留向用例必须用它。
+ */
+function realYtmVideo(id: string, title: string, extra: Record<string, unknown> = {}): YtDlpEntry {
+  return {
+    title,
+    ie_key: "Youtube",
+    id,
+    _type: "url",
+    url: `https://music.youtube.com/watch?v=${id}`,
+    ...extra,
+  } as YtDlpEntry;
+}
+
 describe("YtmusicProvider.search — 搜索 URL 与参数", () => {
   it("走 music.youtube.com/search URL，query 做 URL 编码，flat+dump-json", async () => {
-    h.next.stdout = ndjson([{ id: "abc12345678", title: "T", _type: "video" }]);
+    h.next.stdout = ndjson([realYtmVideo("abc12345678", "T")]);
     await new YtmusicProvider().search("hello world & more");
     expect(h.calls.length).toBe(1);
     const args = h.calls[0].args;
@@ -104,8 +120,8 @@ describe("YtmusicProvider.search — 搜索 URL 与参数", () => {
 
   it("默认 limit=5 offset=0：单条结果照常返回", async () => {
     h.next.stdout = ndjson([
-      { id: "aaaaaaaaaaa", title: "A", _type: "video" },
-      { id: "bbbbbbbbbbb", title: "B", _type: "video" },
+      realYtmVideo("aaaaaaaaaaa", "A"),
+      realYtmVideo("bbbbbbbbbbb", "B"),
     ]);
     const result = await new YtmusicProvider().search("x");
     expect(result.songs.map((s) => s.id)).toEqual(["aaaaaaaaaaa", "bbbbbbbbbbb"]);
@@ -118,7 +134,7 @@ describe("YtmusicProvider.search — 搜索 URL 与参数", () => {
   });
 
   it("结果恒不带 playlists / albums（v1 不做歌单）", async () => {
-    h.next.stdout = ndjson([{ id: "ccccccccccc", title: "C", _type: "video" }]);
+    h.next.stdout = ndjson([realYtmVideo("ccccccccccc", "C")]);
     const result = await new YtmusicProvider().search("x");
     expect(result.playlists).toEqual([]);
     expect(result.albums).toEqual([]);
@@ -126,16 +142,39 @@ describe("YtmusicProvider.search — 搜索 URL 与参数", () => {
 });
 
 describe("YtmusicProvider.search — 条目过滤（只留真视频）", () => {
-  it("保留 _type=video 与 11 位视频 ID 形态的条目，platform=ytmusic", async () => {
+  it("回归：真实条目形态（_type:\"url\" + 11 位 id + watch url）必须保留", async () => {
+    // 部署实测的真实输出（公开字段）：{"title":"說好的幸福呢","ie_key":"Youtube",
+    // "id":"vpBYwcf1p9I","_type":"url","url":"https://music.youtube.com/watch?v=vpBYwcf1p9I"}。
+    // 上一版按 `_type !== "video"` 一票否决 → 搜索恒空。
     h.next.stdout = ndjson([
-      { id: "dQw4w9WgXcQ", title: "Video Type", duration: 212, thumbnail: "http://t/1", _type: "video", uploader: "Chan" },
-      { id: "zzzzzzzzzzz", title: "No Type But Video-Shaped ID", _type: undefined },
+      {
+        title: "說好的幸福呢",
+        ie_key: "Youtube",
+        id: "vpBYwcf1p9I",
+        _type: "url",
+        url: "https://music.youtube.com/watch?v=vpBYwcf1p9I",
+      } as YtDlpEntry,
+    ]);
+    const result = await new YtmusicProvider().search("jay chou");
+    expect(result.songs).toHaveLength(1);
+    expect(result.songs[0]).toMatchObject({
+      id: "vpBYwcf1p9I",
+      name: "說好的幸福呢",
+      platform: "ytmusic",
+    });
+  });
+
+  it("保留 11 位视频 ID 形态的条目（_type url/video/缺失均放行），platform=ytmusic", async () => {
+    h.next.stdout = ndjson([
+      realYtmVideo("dQw4w9WgXcQ", "Video Url Type", { duration: 212, thumbnail: "http://t/1", uploader: "Chan" }),
+      { id: "zzzzzzzzzzz", title: "No Type But Video-Shaped ID" } as YtDlpEntry,
+      { id: "yyyyyyyyyyy", title: "Video Type", _type: "video" } as YtDlpEntry,
     ]);
     const result = await new YtmusicProvider().search("x");
-    expect(result.songs).toHaveLength(2);
+    expect(result.songs).toHaveLength(3);
     expect(result.songs[0]).toEqual({
       id: "dQw4w9WgXcQ",
-      name: "Video Type",
+      name: "Video Url Type",
       artist: "Chan",
       album: "YouTube Music",
       duration: 212,
@@ -144,56 +183,76 @@ describe("YtmusicProvider.search — 条目过滤（只留真视频）", () => {
     });
     expect(result.songs[1].platform).toBe("ytmusic");
     expect(result.songs[1].album).toBe("YouTube Music");
+    expect(result.songs[2].name).toBe("Video Type");
   });
 
-  it("丢弃 mix（RD 前缀）、playlist / album / artist 等 browse 条目", async () => {
+  it("丢弃 mix（RD 前缀）与 playlist / album / artist 等 browse 条目（真实 id 形态）", async () => {
     h.next.stdout = ndjson([
-      { id: "RDCLACK1234", title: "Mix", _type: "playlist" },
-      { id: "VLPL-abcdefgh", title: "My Playlist", _type: "playlist" },
-      { id: "MPREb_abcdefgh", title: "Album", _type: "album" },
-      { id: "artist123456", title: "Artist Card", _type: "artist" },
-      { id: "dQw4w9WgXcQ", title: "Real Video", _type: "video" },
+      { id: "RDCLACKabcdefgh", title: "Mix", _type: "playlist" } as YtDlpEntry,
+      { id: "VLPL-abcdefghij", title: "My Playlist", _type: "playlist" } as YtDlpEntry,
+      { id: "OLAK5uy_k8example", title: "Album", _type: "album" } as YtDlpEntry,
+      { id: "MPEmabcd1234567", title: "Artist Card", _type: "artist" } as YtDlpEntry,
+      realYtmVideo("dQw4w9WgXcQ", "Real Video"),
     ]);
     const result = await new YtmusicProvider().search("x");
     expect(result.songs.map((s) => s.name)).toEqual(["Real Video"]);
   });
 
-  it("丢弃 id 不是 11 位视频形态且无 _type=video 的杂项条目", async () => {
+  it("id 恰为 11 位但 _type 显式是 browse 类型（artist/channel）也丢弃", async () => {
     h.next.stdout = ndjson([
-      { id: "short", title: "Bad ID", _type: undefined },
-      { id: "waytoolongtobeavideo", title: "Long ID" },
-      { id: "dQw4w9WgXcQ", title: "OK" },
+      { id: "artist123456", title: "Artist Card", _type: "artist" } as YtDlpEntry,
+      { id: "channel123456", title: "Channel", _type: "channel" } as YtDlpEntry,
+      realYtmVideo("dQw4w9WgXcQ", "OK"),
     ]);
     const result = await new YtmusicProvider().search("x");
     expect(result.songs.map((s) => s.name)).toEqual(["OK"]);
   });
 
-  it("isYtmusicVideoEntry 单元口径：RD 前缀一票否决", () => {
-    // 即便 _type 缺失或异常，RD 前缀（mix 电台单）也丢弃。
-    expect(isYtmusicVideoEntry({ id: "RD000000000", title: "m" } as YtDlpEntry)).toBe(false);
+  it("丢弃 id 不是 11 位视频形态的杂项条目（即使 _type=video）", async () => {
+    h.next.stdout = ndjson([
+      { id: "short", title: "Bad ID" } as YtDlpEntry,
+      { id: "waytoolongtobeavideo", title: "Long ID" } as YtDlpEntry,
+      { id: "notavideo12345678", title: "Video Type Bad ID", _type: "video" } as YtDlpEntry,
+      realYtmVideo("dQw4w9WgXcQ", "OK"),
+    ]);
+    const result = await new YtmusicProvider().search("x");
+    expect(result.songs.map((s) => s.name)).toEqual(["OK"]);
+  });
+
+  it("isYtmusicVideoEntry 单元口径：id 形态优先，RD 一票否决，browse _type 否决", () => {
+    // 真实形态：_type "url" + 11 位 id → 保留（回归核心）。
+    expect(isYtmusicVideoEntry(realYtmVideo("vpBYwcf1p9I", "v"))).toBe(true);
     expect(isYtmusicVideoEntry({ id: "dQw4w9WgXcQ", title: "v", _type: "video" } as YtDlpEntry)).toBe(true);
     expect(isYtmusicVideoEntry({ id: "dQw4w9WgXcQ", title: "v" } as YtDlpEntry)).toBe(true);
+    // RD 前缀（mix 电台单）：即便 _type 缺失也丢弃。
+    expect(isYtmusicVideoEntry({ id: "RD000000000", title: "m" } as YtDlpEntry)).toBe(false);
+    // browse 条目：VL 前缀歌单 id 长于 11 位 → 丢弃。
     expect(isYtmusicVideoEntry({ id: "VLPLabcdefgh", title: "p", _type: "playlist" } as YtDlpEntry)).toBe(false);
-    expect(isYtmusicVideoEntry({ id: "", title: "no id", _type: "video" } as YtDlpEntry)).toBe(true);
+    expect(isYtmusicVideoEntry({ id: "OLAK5uy_k8example", title: "a", _type: "album" } as YtDlpEntry)).toBe(false);
+    // id 恰 11 位但 _type 显式 browse 类型 → 丢弃。
+    expect(isYtmusicVideoEntry({ id: "artist123456", title: "a", _type: "artist" } as YtDlpEntry)).toBe(false);
+    expect(isYtmusicVideoEntry({ id: "channel12345", title: "c", _type: "channel" } as YtDlpEntry)).toBe(false);
+    // 空 id / 非 11 位 id：丢弃（旧口径里 _type=video 空 id 保留，已按新规则收紧）。
+    expect(isYtmusicVideoEntry({ id: "", title: "no id", _type: "video" } as YtDlpEntry)).toBe(false);
+    expect(isYtmusicVideoEntry({ id: "short", title: "s", _type: "video" } as YtDlpEntry)).toBe(false);
   });
 });
 
 describe("YtmusicProvider.search — offset 切片（照抄 YouTubeProvider）", () => {
   it("total=offset+limit 拉取后本地切片", async () => {
-    const entries = Array.from({ length: 8 }, (_, i) => ({
-      id: `id${String(i).padStart(8, "0")}`,
-      title: `S${i}`,
-      _type: "video",
-    }));
+    // 11 位视频 ID 形态 + 真实 _type:"url"（与部署实测输出一致）。
+    const entries = Array.from({ length: 8 }, (_, i) =>
+      realYtmVideo(`vid${String(i).padStart(8, "0")}`, `S${i}`),
+    );
     h.next.stdout = ndjson(entries);
     const p = new YtmusicProvider();
     const first = await p.search("q", 3, 0);
     expect(h.calls[0].args[0]).toContain("music.youtube.com");
-    expect(first.songs.map((s) => s.id)).toEqual(["id00000000", "id00000001", "id00000002"]);
+    expect(first.songs.map((s) => s.id)).toEqual(["vid00000000", "vid00000001", "vid00000002"]);
 
     h.calls.length = 0;
     const second = await p.search("q", 3, 3);
-    expect(second.songs.map((s) => s.id)).toEqual(["id00000003", "id00000004", "id00000005"]);
+    expect(second.songs.map((s) => s.id)).toEqual(["vid00000003", "vid00000004", "vid00000005"]);
     // 两页在原始结果流上首尾相接：不重不漏。
     expect(second.songs.map((s) => s.id)).not.toEqual(
       expect.arrayContaining(first.songs.map((s) => s.id)),
@@ -203,13 +262,13 @@ describe("YtmusicProvider.search — offset 切片（照抄 YouTubeProvider）",
   it("切片发生在过滤之前：页内 browse 条目被丢弃，但不会把后页条目顶进来", async () => {
     // 前 4 条里混一个 playlist：limit=2 offset=0 → 原始窗口是前 2 条（都是视频）。
     h.next.stdout = ndjson([
-      { id: "id00000000", title: "S0", _type: "video" },
-      { id: "id00000001", title: "S1", _type: "video" },
-      { id: "RD000000001", title: "Mix", _type: "playlist" },
-      { id: "id00000003", title: "S3", _type: "video" },
+      realYtmVideo("vid00000000", "S0"),
+      realYtmVideo("vid00000001", "S1"),
+      { id: "RD000000001", title: "Mix", _type: "playlist" } as YtDlpEntry,
+      realYtmVideo("vid00000003", "S3"),
     ]);
     const result = await new YtmusicProvider().search("q", 2, 0);
-    expect(result.songs.map((s) => s.id)).toEqual(["id00000000", "id00000001"]);
+    expect(result.songs.map((s) => s.id)).toEqual(["vid00000000", "vid00000001"]);
   });
 
   it("窗口内全是 browse 条目时返回空页（而非越界取后面条目）", async () => {
@@ -261,7 +320,7 @@ describe("YtmusicProvider — 代理/cookie 复用模块级注入（youtubeProxy
       "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tsecret-value\n",
     );
     configureYouTubeSource({ proxy: "http://127.0.0.1:7897", cookiesPath: cookiePath });
-    h.next.stdout = ndjson([{ id: "dQw4w9WgXcQ", title: "T", _type: "video" }]);
+    h.next.stdout = ndjson([realYtmVideo("dQw4w9WgXcQ", "T")]);
     await new YtmusicProvider().search("hello");
     const env = h.calls[0].opts.env!;
     expect(env.HTTP_PROXY).toBe("http://127.0.0.1:7897");
