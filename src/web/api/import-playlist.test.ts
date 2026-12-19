@@ -5,6 +5,7 @@ import { createPlayerRouter } from "./player.js";
 import {
   resolveImportPlaylist,
   isYtmNativePlaylistId,
+  isMusicYoutubeHost,
   IMPORT_PREVIEW_LIMIT,
   UNRECOGNIZED_LINK_MESSAGE,
   YTM_NATIVE_PLAYLIST_MESSAGE,
@@ -50,9 +51,9 @@ function depsFor(
 }
 
 describe("resolveImportPlaylist (纯逻辑：解析 + 展开 + 门控)", () => {
-  it("解析 YouTube PL 歌单链接（含 music.youtube.com 域名）并展开预览", async () => {
+  it("解析 YouTube PL 歌单链接（www 域名）并展开预览，platform 维持 youtube", async () => {
     const getPlaylistSongs = vi.fn(async () => songs(3));
-    const result = await resolveImportPlaylist(YTM_DOMAIN_PL_LINK, depsFor({ platform: "youtube", getPlaylistSongs }));
+    const result = await resolveImportPlaylist("https://www.youtube.com/playlist?list=PLwUNvBOxUWrGmsycbYT7PmpAKV6EhvdXj", depsFor({ platform: "youtube", getPlaylistSongs }));
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -67,6 +68,53 @@ describe("resolveImportPlaylist (纯逻辑：解析 + 展开 + 门控)", () => {
     expect(result.coverUrl).toBe("cover-1");
     expect(result.previewSongs).toHaveLength(3);
     expect(result.previewSongs[0]).toMatchObject({ id: "1", name: "song-1", artist: "Adele", duration: 200, platform: "youtube" });
+  });
+
+  it("【体验修复 C】music.youtube.com 链接归 ytmusic：provider / 徽标 / 预览全走 YouTube Music", async () => {
+    const getPlaylistSongs = vi.fn(async () => songs(2, "ytmusic"));
+    const providerFor = vi.fn(() => ({ platform: "ytmusic", getPlaylistSongs }));
+    const result = await resolveImportPlaylist(YTM_DOMAIN_PL_LINK, {
+      providerFor: providerFor as unknown as ResolveImportPlaylistDeps["providerFor"],
+      isPlatformEnabled: (platform) => platform === "ytmusic",
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result).toMatchObject({
+      platform: "ytmusic",
+      playlistId: "PLwUNvBOxUWrGmsycbYT7PmpAKV6EhvdXj",
+      totalCount: 2,
+    });
+    // 门控与 provider 都按 ytmusic 走（不是 youtube）。
+    expect(providerFor).toHaveBeenCalledWith("ytmusic");
+    expect(getPlaylistSongs).toHaveBeenCalledWith("PLwUNvBOxUWrGmsycbYT7PmpAKV6EhvdXj");
+    expect(result.previewSongs[0].platform).toBe("ytmusic");
+  });
+
+  it("【体验修复 C】music.youtube.com 链接由 ytmusic 门控：未启用 → 明确提示且不触碰 provider", async () => {
+    const providerFor = vi.fn(() => { throw new Error("must not be called"); });
+    const result = await resolveImportPlaylist(YTM_DOMAIN_PL_LINK, {
+      providerFor: providerFor as unknown as ResolveImportPlaylistDeps["providerFor"],
+      // enabled 列表里没有 ytmusic（youtube 开着也没用——归类已经是 ytmusic）。
+      isPlatformEnabled: (platform) => platform !== "ytmusic",
+    });
+    expect(result).toMatchObject({ ok: false, message: "音源未启用：ytmusic" });
+    expect(providerFor).not.toHaveBeenCalled();
+  });
+
+  it("【体验修复 C】isMusicYoutubeHost 只认 music.youtube.com 主机（含 BBCode 剥离）", () => {
+    expect(isMusicYoutubeHost("https://music.youtube.com/playlist?list=PLx")).toBe(true);
+    expect(isMusicYoutubeHost("https://MUSIC.YouTube.com/playlist?list=PLx")).toBe(true);
+    // TeamSpeak 客户端粘贴链接时包的 BBCode（[url=目标]显示文本[/url]，
+    // 显示文本通常也是同一条链接；剥离属性后 URL 仍在）。
+    expect(
+      isMusicYoutubeHost("[url=https://music.youtube.com/playlist?list=PLx]https://music.youtube.com/playlist?list=PLx[/url]"),
+    ).toBe(true);
+    expect(isMusicYoutubeHost("https://www.youtube.com/playlist?list=PLx")).toBe(false);
+    expect(isMusicYoutubeHost("https://youtu.be/xyz")).toBe(false);
+    // 主机后缀伪装不算：域名必须恰好是 music.youtube.com。
+    expect(isMusicYoutubeHost("https://music.youtube.com.evil.example/playlist?list=PLx")).toBe(false);
+    expect(isMusicYoutubeHost("随便一句话")).toBe(false);
   });
 
   it("解析网易云 / QQ 歌单链接，并带上 getPlaylistDetail 的名称与封面", async () => {
@@ -220,7 +268,8 @@ describe("POST /api/player/:botId/import-playlist/resolve (路由)", () => {
 
     const allow = routerFixture(provider, { id: "__guest__", role: "guest", bots: "all", guest: { playCollection: true } });
     const res = await request(allow.app).post("/api/player/b/import-playlist/resolve").send({ url: YTM_DOMAIN_PL_LINK }).expect(200);
-    expect(res.body).toMatchObject({ ok: true, platform: "youtube", playlistId: "PLwUNvBOxUWrGmsycbYT7PmpAKV6EhvdXj" });
+    // 【体验修复 C】music.youtube.com 域名的链接归 ytmusic（徽标全链路一致）。
+    expect(res.body).toMatchObject({ ok: true, platform: "ytmusic", playlistId: "PLwUNvBOxUWrGmsycbYT7PmpAKV6EhvdXj" });
   });
 
   it("member 无 player.control → 403（bots 全开，确保 403 来自能力门而非机器人访问门）", async () => {
@@ -231,14 +280,14 @@ describe("POST /api/player/:botId/import-playlist/resolve (路由)", () => {
     expect((await request(app).post("/api/player/b/import-playlist/resolve").send({ url: YTM_DOMAIN_PL_LINK })).status).toBe(403);
   });
 
-  it("未启用平台在路由层同样被门控（enabled 列表里没有 youtube）", async () => {
+  it("未启用平台在路由层同样被门控（music.youtube.com 链接按 ytmusic 门控）", async () => {
     const { app } = routerFixture(
       { platform: "youtube", getPlaylistSongs: async () => songs(1) },
       { role: "admin", username: "owner" },
       { enabled: ["netease"] },
     );
     const res = await request(app).post("/api/player/b/import-playlist/resolve").send({ url: YTM_DOMAIN_PL_LINK }).expect(200);
-    expect(res.body).toMatchObject({ ok: false, message: "音源未启用：youtube" });
+    expect(res.body).toMatchObject({ ok: false, message: "音源未启用：ytmusic" });
   });
 
   it("缺 url → 200 ok:false（弹窗只有一条失败展示路径，与空歌单同契约）", async () => {

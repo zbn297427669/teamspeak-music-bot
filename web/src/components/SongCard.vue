@@ -1,7 +1,14 @@
 <template>
   <div class="song-card" :class="{ active }" @click="onRowClick" @dblclick="showPlay && $emit('play')">
     <div class="song-index">{{ index }}</div>
-    <CoverArt :url="song.coverUrl" :size="36" :radius="6" />
+    <div class="song-cover" :class="{ 'song-cover-pending': pending }">
+      <CoverArt :url="song.coverUrl" :size="36" :radius="6" />
+      <!-- 【体验修复 D】YouTube/YTM 取流 ~12s：封面上叠一个转圈，点没点、
+           等不等一眼可见。纯视觉——不挡点击、不阻塞其他操作。 -->
+      <div v-if="pending" class="song-cover-loading" aria-hidden="true">
+        <span class="song-spinner" />
+      </div>
+    </div>
     <div class="song-info">
       <div class="song-name-row">
         <span class="song-name">{{ song.name }}</span>
@@ -37,7 +44,7 @@
 import { computed } from 'vue';
 import { Icon } from '@iconify/vue';
 import CoverArt from './CoverArt.vue';
-import { Song } from '../stores/player.js';
+import { Song, usePlayerStore } from '../stores/player.js';
 import { useSession } from '../composables/useSession.js';
 
 const props = defineProps<{
@@ -47,6 +54,10 @@ const props = defineProps<{
 }>();
 
 const { can, guestCan } = useSession();
+// 【体验修复 D】store 记 pendingSongKey（playSong / playNextSong 进入解析时
+// 打上、响应回来清除），卡片只读——队列 / 搜索 / 历史 / 歌单页全部生效。
+const playerStore = usePlayerStore();
+const pending = computed(() => playerStore.isSongPending(props.song));
 const showPlay = computed(() => can('player.control') || guestCan('playNow'));
 const showPlayNext = computed(() => can('player.control') || guestCan('playNext'));
 const showAdd = computed(() => can('player.queue') || guestCan('addToQueue'));
@@ -139,6 +150,42 @@ function formatDuration(seconds: number): string {
   text-align: center;
   font-size: 13px;
   color: var(--text-tertiary);
+}
+
+// 封面容器：解析中（YouTube/YTM 取流 ~12s）叠转圈遮罩。
+.song-cover {
+  position: relative;
+  flex-shrink: 0;
+  border-radius: 6px;
+}
+
+.song-cover-pending .cover-art {
+  filter: brightness(0.75);
+}
+
+.song-cover-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+.song-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: song-spinner-spin 0.8s linear infinite;
+}
+
+@keyframes song-spinner-spin {
+  to { transform: rotate(360deg); }
 }
 
 .song-info {

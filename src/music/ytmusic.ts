@@ -1,5 +1,5 @@
 /**
- * 【本地新增】YouTube Music 音源（v1：搜索入口 + 播放复用 YouTube 解析）。
+ * 【本地新增】YouTube Music 音源（搜索入口 + 播放复用 YouTube 解析 + 歌单展开）。
  *
  * 与 YouTube 源的关系（实测核实过的事实）：
  *  - `ytsearch` 前缀在本机 yt-dlp 构建不可用（Unsupported url scheme），
@@ -10,8 +10,12 @@
  *  - 代理 / cookie 复用 youtube.ts 时代的模块级注入（ytdlp.ts 的
  *    configureYouTubeSource / runYtDlp）——config.youtubeProxy /
  *    config.youtubeCookies 对两个源同时生效，不另起配置。
- *  - yt-dlp 不能展开 YTM 原生歌单（LM/L 前缀 browseId，上游 issue #14591），
- *    v1 不做歌单：getPlaylistSongs / getRecommendPlaylists 恒空。
+ *  - 歌单（v1 红线「不做 YTM 歌单」已在体验修复包解除）：YTM 歌单链接与
+ *    YouTube 共用 list id / 视频 ID，展开委托 ytdlp.ts 的共享 helper
+ *    （expandYtPlaylistSongs / fetchYtPlaylistDetail，格式串只留一份）。
+ *    yt-dlp 仍不能展开 YTM **原生**歌单（LM/L 前缀 browseId，上游 issue
+ *    #14591）——那类 id 在 resolve 层（import-playlist.ts）提前友好报错，
+ *    不到达 provider；getRecommendPlaylists 维持恒空。
  *  - 搜索结果只保留真视频条目；mix（RD 前缀电台单）、playlist / album /
  *    artist 等 browse 条目一律丢弃（playlists / albums 恒空数组）。
  */
@@ -20,6 +24,7 @@ import type {
   Song,
   SongUrlResult,
   Playlist,
+  PlaylistDetail,
   SearchResult,
   LyricLine,
   QrCodeResult,
@@ -31,6 +36,8 @@ import {
   ytEntryToSong,
   resolveYtAudioUrl,
   fetchYtVideoEntry,
+  expandYtPlaylistSongs,
+  fetchYtPlaylistDetail,
   type YtDlpEntry,
 } from "./ytdlp.js";
 
@@ -119,11 +126,20 @@ export class YtmusicProvider implements MusicProvider {
   }
 
   /**
-   * v1 不做歌单：yt-dlp 不能展开 YTM 原生歌单（LM/L 前缀 browseId，
-   * 上游 issue #14591）。恒空数组——调用方按「歌单为空」处理，不报错。
+   * 【体验修复 C】歌单展开：YTM 歌单与 YouTube 共用 list id / 视频 ID，
+   * 委托 ytdlp.ts 的共享展开 helper（格式串只留一份）。失败 / 空列表 → []。
+   * YTM 原生歌单（L/LM 前缀）yt-dlp 展开不了，但这类 id 在 resolve 层
+   * （import-playlist.ts）已提前友好报错，正常不会到达这里；真到了也只是 []。
    */
-  async getPlaylistSongs(_playlistId: string): Promise<Song[]> {
-    return [];
+  async getPlaylistSongs(playlistId: string): Promise<Song[]> {
+    return expandYtPlaylistSongs(playlistId, "ytmusic");
+  }
+
+  /**
+   * 【体验修复 B】歌单元数据（名称 / 封面）：与 YouTube 源同一共享 helper。
+   */
+  async getPlaylistDetail(playlistId: string): Promise<PlaylistDetail | null> {
+    return fetchYtPlaylistDetail(playlistId);
   }
 
   async getRecommendPlaylists(): Promise<Playlist[]> {

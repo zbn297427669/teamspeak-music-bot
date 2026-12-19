@@ -1,4 +1,4 @@
-import { parsePlaylistRef, type PlaylistRef } from "../../bot/song-ref.js";
+import { parsePlaylistRef, stripUrlBBCode, type PlaylistRef } from "../../bot/song-ref.js";
 import type { MusicProvider, Song } from "../../music/provider.js";
 
 /**
@@ -9,7 +9,15 @@ import type { MusicProvider, Song } from "../../music/provider.js";
  *    绝不向用户给的原始 URL 发任何请求（无 SSRF 面）；
  *  - 错误信息不回显原始 URL 之外的内容——上游异常细节只经 onExpansionError
  *    写日志，前端只拿到通用文案。
+ *
+ * 【体验修复 C】平台归类：粘贴链接的主机是 music.youtube.com 时归 ytmusic
+ * （徽标 / provider / 收藏都走 YouTube Music 源）；youtube.com / youtu.be
+ * 维持 youtube。parsePlaylistRef 本身不动——聊天命令 !playlist 的既有行为
+ * （music.youtube.com 也归 youtube）保持原样。
  */
+
+/** 导入结果的平台：parsePlaylistRef 的白名单 + music.youtube.com 归到的 ytmusic。 */
+export type ImportPlatform = PlaylistRef["platform"] | "ytmusic";
 
 /** 预览最多返回的歌曲条数——UI 列这么多行，另标注「共 N 首」。 */
 export const IMPORT_PREVIEW_LIMIT = 50;
@@ -25,11 +33,11 @@ export interface ImportPreviewSong {
 
 export interface ImportPlaylistResolved {
   ok: true;
-  platform: PlaylistRef["platform"];
+  platform: ImportPlatform;
   playlistId: string;
   totalCount: number;
   previewSongs: ImportPreviewSong[];
-  /** 歌单名——只有能提供 getPlaylistDetail 的音源有（netease/qq/kugou/jellyfin；youtube 没有）。 */
+  /** 歌单名——只有能提供 getPlaylistDetail 的音源有（netease/qq/kugou/jellyfin/youtube/ytmusic）。 */
   name?: string;
   coverUrl?: string;
 }
@@ -43,11 +51,11 @@ export type ResolveImportPlaylistResult = ImportPlaylistResolved | ImportPlaylis
 
 export interface ResolveImportPlaylistDeps {
   /** 按链接解析出的平台取 provider（路由注入作用域账号视图）。 */
-  providerFor: (platform: PlaylistRef["platform"]) => MusicProvider;
+  providerFor: (platform: ImportPlatform) => MusicProvider;
   /** 音源门控（enabledProviders），与 bot.assertProviderEnabled 同口径。 */
   isPlatformEnabled: (platform: string) => boolean;
   /** 上游展开异常只写日志（红线：细节不回前端）。 */
-  onExpansionError?: (err: unknown, platform: PlaylistRef["platform"], playlistId: string) => void;
+  onExpansionError?: (err: unknown, platform: ImportPlatform, playlistId: string) => void;
 }
 
 export const UNRECOGNIZED_LINK_MESSAGE = "无法识别该链接：目前仅支持 网易云音乐 / QQ音乐 / YouTube 的歌单链接";
@@ -62,6 +70,19 @@ export const EXPANSION_FAILED_MESSAGE = "歌单展开失败，请稍后重试";
  */
 export function isYtmNativePlaylistId(id: string): boolean {
   return /^L/.test(id);
+}
+
+/**
+ * 【体验修复 C】粘贴链接的主机是否为 music.youtube.com（YouTube Music 域）。
+ * 只做主机解析、绝不发请求（安全红线不变）；BBCode 剥离与聊天命令同一把刀。
+ */
+export function isMusicYoutubeHost(raw: string): boolean {
+  try {
+    const parsed = new URL(stripUrlBBCode(raw).trim());
+    return parsed.hostname.toLowerCase() === "music.youtube.com";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -89,17 +110,23 @@ export async function resolveImportPlaylist(
     return { ok: false, message: YTM_NATIVE_PLAYLIST_MESSAGE };
   }
 
-  if (!deps.isPlatformEnabled(ref.platform)) {
-    return { ok: false, message: `音源未启用：${ref.platform}` };
+  // 【体验修复 C】music.youtube.com 主机 → ytmusic（徽标 / provider / 收藏
+  // 全链路挂 YouTube Music 牌）；youtube.com / youtu.be 维持 youtube。
+  // parsePlaylistRef 不动——聊天命令 !playlist 的既有归类保持原样。
+  const platform: ImportPlatform =
+    ref.platform === "youtube" && isMusicYoutubeHost(url) ? "ytmusic" : ref.platform;
+
+  if (!deps.isPlatformEnabled(platform)) {
+    return { ok: false, message: `音源未启用：${platform}` };
   }
 
-  const provider = deps.providerFor(ref.platform);
+  const provider = deps.providerFor(platform);
 
   let songs: Song[];
   try {
     songs = await provider.getPlaylistSongs(ref.id);
   } catch (err) {
-    deps.onExpansionError?.(err, ref.platform, ref.id);
+    deps.onExpansionError?.(err, platform, ref.id);
     return { ok: false, message: EXPANSION_FAILED_MESSAGE };
   }
 
@@ -113,7 +140,7 @@ export async function resolveImportPlaylist(
     artist: song.artist,
     duration: song.duration,
     coverUrl: song.coverUrl,
-    platform: song.platform ?? ref.platform,
+    platform: song.platform ?? platform,
   }));
 
   // 歌单元数据（名称/封面）best-effort：没有 getPlaylistDetail 的音源
@@ -133,7 +160,7 @@ export async function resolveImportPlaylist(
 
   return {
     ok: true,
-    platform: ref.platform,
+    platform,
     playlistId: ref.id,
     totalCount: songs.length,
     previewSongs,
