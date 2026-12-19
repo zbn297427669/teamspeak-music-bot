@@ -93,6 +93,8 @@ export interface FavoritePlaylist {
   name: string;
   coverUrl: string;
   songCount: number;
+  /** true = 通过「导入歌单」弹窗收藏（卡片显示「导入」角标）；旧接口响应可能缺席。 */
+  imported?: boolean;
   createdAt: string;
 }
 
@@ -861,7 +863,7 @@ export const usePlayerStore = defineStore('player', {
       }
     },
 
-    async addFavorite(playlist: { platform: string; playlistId: string; name: string; coverUrl: string; songCount: number }) {
+    async addFavorite(playlist: { platform: string; playlistId: string; name: string; coverUrl: string; songCount: number; imported?: boolean }) {
       try {
         await axios.post('/api/favorites', playlist);
         await this.fetchFavorites();

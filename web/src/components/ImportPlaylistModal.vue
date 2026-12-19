@@ -176,12 +176,15 @@ async function doFavorite() {
   acting.value = 'fav';
   try {
     // 复用现有收藏机制（POST /api/favorites），不新造存储。
+    // imported: true → 后端落 imported 标记，卡片显示「导入」角标
+    // （区别于详情页 / 搜索页心形收藏的平台原生歌单）。
     await store.addFavorite({
       platform: r.platform,
       playlistId: r.playlistId,
       name: r.name || '导入歌单',
       coverUrl: r.coverUrl ?? '',
       songCount: r.totalCount,
+      imported: true,
     });
     close();
   } finally {
