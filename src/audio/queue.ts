@@ -288,6 +288,33 @@ export class PlayQueue {
     return this.songs[this.currentIndex];
   }
 
+  /**
+   * 【本地新增】无副作用的「下一首」探测——队列预热（music/prewarm.ts）用：
+   * 只回答「接下来会播哪首」，不推进指针、不动历史 / 前进栈 / 洗牌袋，
+   * 因此可以在播放路径上随时调用而不干扰 next() 的语义。
+   *
+   * 只有确定性模式有答案：
+   *  - Sequential：数组下一位；已到队尾 → null（next() 同样返回 null）。
+   *  - Loop：环形下一位（与 next() 的取模一致；单曲目时返回自身——调用方
+   *    的缓存命中检查会跳过它，因为正在播的曲目已在解析缓存里）。
+   *  - Random / RandomLoop：下一首由 Math.random 从洗牌袋里抽，无法在不
+   *    消费随机性的前提下预知 → 一律 null（预热放弃，不做无把握的赌）。
+   * 未开播（currentIndex < 0）或空队列 → null。
+   */
+  peekNext(): QueuedSong | null {
+    if (this.songs.length === 0 || this.currentIndex < 0) return null;
+    switch (this.mode) {
+      case PlayMode.Sequential: {
+        const nextIndex = this.currentIndex + 1;
+        return nextIndex < this.songs.length ? this.songs[nextIndex] : null;
+      }
+      case PlayMode.Loop:
+        return this.songs[(this.currentIndex + 1) % this.songs.length];
+      default:
+        return null;
+    }
+  }
+
   list(): QueuedSong[] {
     return [...this.songs];
   }

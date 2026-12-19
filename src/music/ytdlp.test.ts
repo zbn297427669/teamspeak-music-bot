@@ -52,6 +52,7 @@ import {
   expandYtPlaylistSongs,
   fetchYtPlaylistDetail,
   resolveYtAudioUrl,
+  hasCachedYtAudioUrl,
   resetYtAudioUrlCache,
   YT_AUDIO_URL_CACHE_TTL_MS,
   type YtDlpEntry,
@@ -310,5 +311,54 @@ describe("resolveYtAudioUrl — 取流缓存", () => {
     h.next.stdout = "https://manifest.googlevideo.com/y\n";
     expect(await resolveYtAudioUrl("resetVideo")).toBe("https://manifest.googlevideo.com/y");
     expect(h.calls).toHaveLength(2);
+  });
+});
+// ---------------------------------------------------------------------------
+// D2：hasCachedYtAudioUrl —— 预热侧的「缓存是否已命中」谓词（与 resolveYtAudioUrl
+// 同一 TTL 口径；过期条目顺手清掉）。
+// ---------------------------------------------------------------------------
+
+describe("hasCachedYtAudioUrl — 取流缓存命中谓词", () => {
+  it("没解析过的 id → false，且不起子进程", () => {
+    expect(hasCachedYtAudioUrl("never1234567")).toBe(false);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it("解析成功后 TTL 内 → true", async () => {
+    h.next.stdout = "https://manifest.googlevideo.com/audio\n";
+    await resolveYtAudioUrl("peekVideo1");
+    expect(hasCachedYtAudioUrl("peekVideo1")).toBe(true);
+  });
+
+  it("TTL 过期 → false，且过期条目被清掉（与 resolveYtAudioUrl 同口径）", async () => {
+    const nowSpy = vi.spyOn(Date, "now");
+    const t0 = 2_000_000;
+    nowSpy.mockReturnValue(t0);
+    h.next.stdout = "https://manifest.googlevideo.com/old\n";
+    await resolveYtAudioUrl("peekTtl");
+
+    nowSpy.mockReturnValue(t0 + YT_AUDIO_URL_CACHE_TTL_MS - 1);
+    expect(hasCachedYtAudioUrl("peekTtl")).toBe(true);
+
+    nowSpy.mockReturnValue(t0 + YT_AUDIO_URL_CACHE_TTL_MS);
+    expect(hasCachedYtAudioUrl("peekTtl")).toBe(false);
+    // 过期条目已不在缓存里：下一次解析必然真起 yt-dlp。
+    h.next.stdout = "https://manifest.googlevideo.com/fresh\n";
+    expect(await resolveYtAudioUrl("peekTtl")).toBe("https://manifest.googlevideo.com/fresh");
+    expect(h.calls).toHaveLength(2);
+  });
+
+  it("解析失败不写缓存 → 谓词始终 false", async () => {
+    h.next.error = new Error("bot check");
+    expect(await resolveYtAudioUrl("peekFail")).toBeNull();
+    expect(hasCachedYtAudioUrl("peekFail")).toBe(false);
+  });
+
+  it("resetYtAudioUrlCache 后 → false", async () => {
+    h.next.stdout = "https://manifest.googlevideo.com/x\n";
+    await resolveYtAudioUrl("peekReset");
+    expect(hasCachedYtAudioUrl("peekReset")).toBe(true);
+    resetYtAudioUrlCache();
+    expect(hasCachedYtAudioUrl("peekReset")).toBe(false);
   });
 });

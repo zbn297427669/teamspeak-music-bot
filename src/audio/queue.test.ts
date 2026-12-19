@@ -743,3 +743,76 @@ describe("PlayQueue", () => {
     });
   });
 });
+
+// 【本地新增】peekNext：队列预热（music/prewarm.ts）用的无副作用「下一首」探测。
+describe("PlayQueue.peekNext", () => {
+  let queue: PlayQueue;
+
+  beforeEach(() => {
+    queue = new PlayQueue();
+  });
+
+  it("returns null on an empty or unstarted queue", () => {
+    expect(queue.peekNext()).toBeNull();
+    queue.add(makeSong("1"));
+    expect(queue.peekNext()).toBeNull(); // not playing yet (currentIndex < 0)
+  });
+
+  it("sequential: peeks the next slot without advancing", () => {
+    queue.setMode(PlayMode.Sequential);
+    for (const id of ["1", "2", "3"]) queue.add(makeSong(id));
+    queue.play();
+    expect(queue.peekNext()?.id).toBe("2");
+    // 无副作用：指针 / 历史都不动。
+    expect(queue.current()?.id).toBe("1");
+    expect(queue.getCurrentIndex()).toBe(0);
+    // peek 之后 next() 语义不受影响。
+    expect(queue.next()?.id).toBe("2");
+    expect(queue.current()?.id).toBe("2");
+    expect(queue.peekNext()?.id).toBe("3");
+    expect(queue.next()?.id).toBe("3");
+    expect(queue.peekNext()).toBeNull(); // 队尾
+  });
+
+  it("loop: wraps around like next() does", () => {
+    queue.setMode(PlayMode.Loop);
+    for (const id of ["a", "b", "c"]) queue.add(makeSong(id));
+    queue.play();
+    expect(queue.peekNext()?.id).toBe("b");
+    queue.next();
+    queue.next(); // now on "c"
+    expect(queue.current()?.id).toBe("c");
+    expect(queue.peekNext()?.id).toBe("a"); // 环形回到起点
+  });
+
+  it("loop with a single song peeks itself（预热侧缓存命中检查会跳过）", () => {
+    queue.setMode(PlayMode.Loop);
+    queue.add(makeSong("solo"));
+    queue.play();
+    expect(queue.peekNext()?.id).toBe("solo");
+  });
+
+  it.each([PlayMode.Random, PlayMode.RandomLoop])(
+    "%s: next song is nondeterministic — never peeks",
+    (mode) => {
+      queue.setMode(mode);
+      for (const id of ["1", "2", "3"]) queue.add(makeSong(id));
+      queue.play();
+      expect(queue.peekNext()).toBeNull();
+      // 随机模式下 peek 不消费洗牌袋：next() 行为不变。
+      expect(queue.next()).not.toBeNull();
+    },
+  );
+
+  it("keeps working after addNext / remove (index bookkeeping stays live)", () => {
+    queue.setMode(PlayMode.Sequential);
+    queue.add(makeSong("1"));
+    queue.add(makeSong("2"));
+    queue.add(makeSong("3"));
+    queue.play();
+    queue.addNext(makeSong("x")); // 插到当前曲后面：[1, x, 2, 3]
+    expect(queue.peekNext()?.id).toBe("x");
+    queue.remove(1); // 删掉 x：[1, 2, 3]，peek 应跟着平移
+    expect(queue.peekNext()?.id).toBe("2");
+  });
+});

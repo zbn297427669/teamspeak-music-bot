@@ -14,6 +14,7 @@ import { RISK_CONTROL_CODE, RiskControlError, toPlayFailure } from "../music/pro
 import { PlayQueue, PlayMode, type QueuedSong } from "../audio/queue.js";
 import type { MusicProvider, Platform, PlayFailure, Song, SongUrlResult } from "../music/provider.js";
 import { musicRequestError } from "../music/request-error.js";
+import { prewarmNextQueueAudio } from "../music/prewarm.js";
 import {
   parseCommand,
   canRunCommand,
@@ -537,6 +538,11 @@ export class BotInstance extends EventEmitter {
       this.logger,
       profileConfig,
       options.tsOptions.nickname,
+      // 【本地新增】封面下载兜底代理 getter：i.ytimg.com 直连间歇 ECONNRESET，
+      // 下载失败时经 config.youtubeProxy 再试一次（只挂那一次请求的 axios
+      // proxy 选项，不设全局 env）。getter 形态与 OpenProtocolManager 的
+      // getConfig 同理：调用时读共享 config 对象，缺席 / 空串 = 纯直连不变。
+      () => this.config?.youtubeProxy ?? "",
     );
 
     // Best-effort: a corrupted/locked avatar file must not block bot startup.
@@ -1891,6 +1897,12 @@ export class BotInstance extends EventEmitter {
     // Profile uploads can outlive a short track. Let the queue advance while
     // the profile manager's generation checks discard superseded updates.
     void this.syncProfileToSong(song);
+    // 【本地新增】队列预热：当前曲已成功开播，fire-and-forget 预取队列下一首
+    // 的流地址（仅 youtube/ytmusic 且缓存未命中、全局并发 1、失败静默——见
+    // music/prewarm.ts）。下一首开播即命中 ytdlp 取流缓存（~12s → 0ms）。
+    // 写成模块函数调用、内部全容忍：假 BotInstance / 假 queue（无 peekNext）
+    // 的测试对象上也不炸、绝不阻塞播放。
+    prewarmNextQueueAudio(this.queue, this.logger);
     return true;
   }
 

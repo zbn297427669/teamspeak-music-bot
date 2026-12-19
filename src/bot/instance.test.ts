@@ -16,6 +16,15 @@ import type { BotConfig } from "../data/config.js";
 import { ManagedVoiceClientRegistry } from "./managed-voice-clients.js";
 import { BiliStationNameSync } from "../music/bili-name-sync.js";
 
+// 【本地新增】队列预热钩子：resolveAndPlay 成功尾部调用模块函数
+// prewarmNextQueueAudio(this.queue, this.logger)（与 applyStreamProxy 同理，
+// 假 BotInstance 上也要安全）。这里整体 mock 掉，只断言「钩子被触发 / 未触发」，
+// 不起真 yt-dlp、不碰 ytdlp 缓存。
+const { mockPrewarm } = vi.hoisted(() => ({ mockPrewarm: vi.fn() }));
+vi.mock("../music/prewarm.js", () => ({
+  prewarmNextQueueAudio: mockPrewarm,
+}));
+
 // Constructing a real BotInstance is heavy (spawns a TS3Client, AudioPlayer,
 // reads avatars, etc.), and runExclusive only touches a single private field
 // (`playGate`). So we exercise the ACTUAL shipped method via its prototype,
@@ -602,6 +611,36 @@ it.each(["netease", "spotify"])("keeps %s playback successful when saving histor
   expect(player.getState()).toBe("playing");
   expect(ctx.emit).toHaveBeenCalledWith("stateChange");
   expect(ctx.syncProfileToSong).toHaveBeenCalledTimes(1);
+});
+
+// 【本地新增】队列预热钩子的触发时机：只在 resolveAndPlay 成功尾部触发一次，
+// 失败路径（拿不到 URL / 被取消）不触发。
+describe("BotInstance.resolveAndPlay — prewarm hook (本地新增)", () => {
+  beforeEach(() => mockPrewarm.mockClear());
+
+  it("fires once with (queue, logger) after a successful start", async () => {
+    const player = makePlayer();
+    const ctx = makeResolveCtx({
+      controller: makeController(),
+      player,
+      url: "https://example.com/track",
+    });
+    const queueStub = { current: vi.fn(() => null), peekNext: vi.fn(() => null) };
+    ctx.queue = queueStub;
+
+    expect(await resolveAndPlay.call(ctx, { ...spotifySong(), platform: "netease" })).toBe(true);
+    expect(mockPrewarm).toHaveBeenCalledTimes(1);
+    expect(mockPrewarm).toHaveBeenCalledWith(queueStub, ctx.logger);
+  });
+
+  it("does not fire when playback fails to start", async () => {
+    const player = makePlayer();
+    const ctx = makeResolveCtx({ controller: makeController(), player, url: "" });
+
+    expect(await resolveAndPlay.call(ctx, { ...spotifySong(), platform: "netease" })).toBe(false);
+    expect(player.play).not.toHaveBeenCalled();
+    expect(mockPrewarm).not.toHaveBeenCalled();
+  });
 });
 
 it("advances again when a track ends during a slow profile upload", async () => {

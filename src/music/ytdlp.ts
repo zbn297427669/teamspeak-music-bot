@@ -249,6 +249,19 @@ export function resetYtAudioUrlCache(): void {
   ytAudioUrlCache.clear();
 }
 
+/**
+ * 取流缓存里是否已有该视频 ID 的**有效**（未过期）条目。与 resolveYtAudioUrl
+ * 的命中判定同一口径（TTL 内 = 命中；过期条目顺手清掉）。队列预热侧用它
+ * 在发起任何异步调用之前就跳过已命中的曲目——复用同一份缓存，不另建一套。
+ */
+export function hasCachedYtAudioUrl(videoId: string): boolean {
+  const hit = ytAudioUrlCache.get(videoId);
+  if (!hit) return false;
+  if (Date.now() - hit.cachedAt < YT_AUDIO_URL_CACHE_TTL_MS) return true;
+  ytAudioUrlCache.delete(videoId);
+  return false;
+}
+
 export async function resolveYtAudioUrl(videoId: string): Promise<string | null> {
   const hit = ytAudioUrlCache.get(videoId);
   if (hit) {
