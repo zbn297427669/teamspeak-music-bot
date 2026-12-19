@@ -30,16 +30,14 @@
         <span class="section-count">{{ visibleFavorites.length }}</span>
       </h2>
       <div class="playlist-grid">
-        <RouterLink
+        <PlaylistCard
           v-for="fav in visibleFavorites"
           :key="fav.id"
+          :item="fav"
           :to="`/playlist/${fav.playlistId}?platform=${fav.platform}`"
-          class="playlist-card hover-scale"
-        >
-          <CoverArt :url="fav.coverUrl" :size="160" :radius="10" :show-shadow="true" />
-          <div class="playlist-name">{{ fav.name }}</div>
-          <div class="playlist-count">{{ fav.songCount }} 首</div>
-        </RouterLink>
+          deletable
+          @delete="store.removeFavorite(fav.id)"
+        />
       </div>
     </section>
 
@@ -51,16 +49,12 @@
         <SourceTabs :model-value="userSourceSafe" @update:model-value="userSource = $event" :sources="userAvailable" />
       </h2>
       <div class="playlist-grid">
-        <RouterLink
+        <PlaylistCard
           v-for="pl in currentUserPlaylists"
           :key="pl.id"
+          :item="pl"
           :to="`/playlist/${pl.id}?platform=${pl.platform}`"
-          class="playlist-card hover-scale"
-        >
-          <CoverArt :url="pl.coverUrl" :size="160" :radius="10" :show-shadow="true" />
-          <div class="playlist-name">{{ pl.name }}</div>
-          <div class="playlist-count">{{ pl.songCount }} 首</div>
-        </RouterLink>
+        />
       </div>
     </section>
 
@@ -95,7 +89,6 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue';
-import { RouterLink } from 'vue-router';
 import { Icon } from '@iconify/vue';
 import axios from 'axios';
 import { usePlayerStore, type Song, type Source } from '../stores/player.js';
@@ -107,10 +100,10 @@ import {
   resolvePlatformFilter,
 } from '../stores/platformFilter.js';
 import { useSession } from '../composables/useSession.js';
-import CoverArt from '../components/CoverArt.vue';
 import SongCard from '../components/SongCard.vue';
 import SourceTabs from '../components/SourceTabs.vue';
 import ImportPlaylistModal from '../components/ImportPlaylistModal.vue';
+import PlaylistCard from '../components/PlaylistCard.vue';
 
 const store = usePlayerStore();
 const { can, guestCan } = useSession();

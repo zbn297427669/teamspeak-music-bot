@@ -116,6 +116,13 @@ export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   playMode: "seq",
 };
 
+/**
+ * 导入弹窗收藏时的兜底歌单名——只有 ImportPlaylistModal 的 doFavorite 会产出
+ * 这个名字（Playlist.vue / Search.vue 的心形收藏用真实名或「未知歌单」）。
+ * 收藏自愈（favorite-heal）与迁移回填都拿它当「旧版导入流产物」的签名特征。
+ */
+export const FAVORITE_FALLBACK_NAME = "导入歌单";
+
 export interface FavoritePlaylist {
   id: number;
   userId: string;
@@ -124,6 +131,13 @@ export interface FavoritePlaylist {
   name: string;
   coverUrl: string;
   songCount: number;
+  /** true = 通过「导入歌单」弹窗收藏（卡片显示「导入」角标）。 */
+  imported: boolean;
+  /**
+   * 自愈尝试时间戳（'' = 从未尝试）。收藏自愈对每行只尝试一次
+   * （成功或失败都落此标记），避免每次加载重复解析 / 对 yt-dlp 狂刷。
+   */
+  healedAt: string;
   createdAt: string;
 }
 
@@ -193,10 +207,18 @@ export interface BotDatabase {
   savePlayMode(botId: string, playMode: string): void;
   getCustomAvatarPath(botId: string): string | null;
   setCustomAvatarPath(botId: string, path: string | null): void;
-  addFavorite(userId: string, playlist: { platform: string; playlistId: string; name: string; coverUrl: string; songCount: number }): void;
+  addFavorite(userId: string, playlist: { platform: string; playlistId: string; name: string; coverUrl: string; songCount: number; imported?: boolean }): void;
   removeFavorite(userId: string, playlistId: string, platform: string): boolean;
   getFavorites(userId: string): FavoritePlaylist[];
   isFavorited(userId: string, playlistId: string, platform: string): boolean;
+  /**
+   * 【收藏自愈】原子认领一行的自愈尝试权：仅当 healedAt 仍为 '' 时写入
+   * 时间戳并返回 true（已认领过 / 不存在 → false）。认领即计一次尝试——
+   * 失败也不重试，杜绝每次加载重复解析。
+   */
+  claimFavoriteHeal(id: number, now: string): boolean;
+  /** 【收藏自愈】回写单行的真实元数据（平台纠正 / 名称 / 封面补全）。 */
+  updateFavorite(id: number, patch: { platform: string; name: string; coverUrl: string }): void;
   // Per-user music account cookies (#164).
   getUserMusicCookie(userId: string, platform: string): string | null;
   setUserMusicCookie(userId: string, platform: string, cookie: string): void;
@@ -320,6 +342,26 @@ function migrateSchema(db: Database.Database): void {
   if (!historyColNames.includes("requestedBy")) {
     db.exec("ALTER TABLE play_history ADD COLUMN requestedBy TEXT NOT NULL DEFAULT ''");
   }
+
+  // 【收藏修复】favorite_playlists 两列：
+  //  - imported：是否「导入歌单」弹窗收藏（卡片「导入」角标）。
+  //  - healedAt：自愈尝试时间戳（每行只尝试一次，失败不重试）。
+  const favoriteColumns = db.prepare("PRAGMA table_info(favorite_playlists)").all() as Array<{ name: string }>;
+  const favoriteColNames = favoriteColumns.map((c) => c.name);
+  if (!favoriteColNames.includes("imported")) {
+    db.exec("ALTER TABLE favorite_playlists ADD COLUMN imported INTEGER NOT NULL DEFAULT 0");
+    // 旧行回填（当时还没有这一列）：
+    //  - name 是导入弹窗的兜底名 → 一定是弹窗产物（心形收藏用真实名或「未知歌单」）；
+    //  - youtube / ytmusic 行 → 旧版里 YT 系收藏只可能来自导入弹窗：应用没有
+    //    YT 原生歌单库入口（「我的歌单」无 youtube/ytmusic 页签，搜索结果也不含
+    //    YT 歌单），故一并标 imported。
+    db.prepare(
+      `UPDATE favorite_playlists SET imported = 1 WHERE name = ? OR platform IN ('youtube', 'ytmusic')`,
+    ).run(FAVORITE_FALLBACK_NAME);
+  }
+  if (!favoriteColNames.includes("healedAt")) {
+    db.exec("ALTER TABLE favorite_playlists ADD COLUMN healedAt TEXT NOT NULL DEFAULT ''");
+  }
 }
 
 function initTables(db: Database.Database): void {
@@ -407,6 +449,8 @@ function initTables(db: Database.Database): void {
       name TEXT NOT NULL,
       coverUrl TEXT NOT NULL DEFAULT '',
       songCount INTEGER NOT NULL DEFAULT 0,
+      imported INTEGER NOT NULL DEFAULT 0,
+      healedAt TEXT NOT NULL DEFAULT '',
       createdAt TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (userId) REFERENCES users(id) ON DELETE CASCADE,
       UNIQUE(userId, platform, playlistId)
@@ -545,6 +589,13 @@ export function ensureGuestUser(db: Database.Database): void {
   ).run(GUEST_USER_ID, GUEST_USERNAME, now, now);
 }
 
+/** favorite_playlists 的原始行（SQLite INTEGER → number），映射成接口形态用。 */
+type FavoriteRow = Omit<FavoritePlaylist, "imported"> & { imported: number };
+
+function toFavoritePlaylist(row: FavoriteRow): FavoritePlaylist {
+  return { ...row, imported: row.imported === 1 };
+}
+
 export function createDatabase(dbPath: string): BotDatabase {
   const db = new Database(dbPath);
   db.pragma("journal_mode = WAL");
@@ -617,8 +668,8 @@ export function createDatabase(dbPath: string): BotDatabase {
   const updateCustomAvatar = db.prepare(`UPDATE bot_instances SET custom_avatar_path = ? WHERE id = ?`);
 
   const insertFavorite = db.prepare(`
-    INSERT INTO favorite_playlists (userId, platform, playlistId, name, coverUrl, songCount)
-    VALUES (@userId, @platform, @playlistId, @name, @coverUrl, @songCount)
+    INSERT INTO favorite_playlists (userId, platform, playlistId, name, coverUrl, songCount, imported)
+    VALUES (@userId, @platform, @playlistId, @name, @coverUrl, @songCount, @imported)
   `);
 
   const deleteFavorite = db.prepare(`
@@ -626,8 +677,19 @@ export function createDatabase(dbPath: string): BotDatabase {
   `);
 
   const selectFavorites = db.prepare(`
-    SELECT id, userId, platform, playlistId, name, coverUrl, songCount, createdAt
+    SELECT id, userId, platform, playlistId, name, coverUrl, songCount, imported, healedAt, createdAt
     FROM favorite_playlists WHERE userId = ? ORDER BY createdAt DESC
+  `);
+
+  // 【收藏自愈】原子认领：healedAt 仍为 '' 才写入时间戳（并发 / 重复加载只认领一次）。
+  const claimFavoriteHealStmt = db.prepare(`
+    UPDATE favorite_playlists SET healedAt = @now WHERE id = @id AND healedAt = ''
+  `);
+
+  // 【收藏自愈】回写真实元数据（平台纠正 youtube→ytmusic / 名称 / 封面补全）。
+  const updateFavoriteStmt = db.prepare(`
+    UPDATE favorite_playlists SET platform = @platform, name = @name, coverUrl = @coverUrl
+    WHERE id = @id
   `);
 
   const checkFavorited = db.prepare(`
@@ -947,7 +1009,7 @@ export function createDatabase(dbPath: string): BotDatabase {
     },
 
     addFavorite(userId, playlist) {
-      insertFavorite.run({ userId, ...playlist });
+      insertFavorite.run({ userId, ...playlist, imported: playlist.imported ? 1 : 0 });
     },
 
     removeFavorite(userId, playlistId, platform) {
@@ -956,12 +1018,21 @@ export function createDatabase(dbPath: string): BotDatabase {
     },
 
     getFavorites(userId) {
-      return selectFavorites.all(userId) as FavoritePlaylist[];
+      return (selectFavorites.all(userId) as FavoriteRow[]).map(toFavoritePlaylist);
     },
 
     isFavorited(userId, playlistId, platform) {
       const row = checkFavorited.get(userId, playlistId, platform);
       return row !== undefined;
+    },
+
+    claimFavoriteHeal(id, now) {
+      const result = claimFavoriteHealStmt.run({ now, id });
+      return result.changes > 0;
+    },
+
+    updateFavorite(id, patch) {
+      updateFavoriteStmt.run({ id, ...patch });
     },
 
     getUserMusicCookie(userId, platform) {

@@ -24,6 +24,8 @@ import { createUsersRouter } from "./api/users.js";
 import { createAuditStore } from "../data/audit.js";
 import { createAuditRouter } from "./api/audit.js";
 import { createFavoritesRouter } from "./api/favorites.js";
+import { createFavoriteHealer } from "./api/favorite-heal.js";
+import { fetchYtPlaylistDetail } from "../music/ytdlp.js";
 import { createPersonalMusicRouter } from "./api/personal-music.js";
 import { createMusicAccountsRouter } from "./api/music-accounts.js";
 import { createSavedQueuesRouter } from "./api/saved-queues.js";
@@ -246,7 +248,36 @@ export function createWebServer(options: WebServerOptions): WebServer {
       }),
     );
   }
-  app.use("/api/favorites", requireNotGuest, createFavoritesRouter(options.database, logger));
+  // 【收藏自愈】GET /api/favorites 返回后 fire-and-forget 补全旧版收藏
+  // （空封面 / 兜底名「导入歌单」/ youtube 误标 music.youtube.com）。
+  // YouTube/YTM 走 yt-dlp 共享底座（fetchYtPlaylistDetail，代理/cookie 用
+  // 启动时 configureYouTubeSource 注入的同一份）；其余平台走全局 provider 的
+  // getPlaylistDetail。每行至多解析一次（healedAt 认领），失败不重试。
+  const favoriteHealer = createFavoriteHealer({
+    database: options.database,
+    logger: logger.child({ component: "favorites-heal" }),
+    getDetail: async (platform, playlistId) => {
+      try {
+        if (platform === "youtube" || platform === "ytmusic") {
+          return await fetchYtPlaylistDetail(playlistId);
+        }
+        const provider =
+          platform === "netease"
+            ? options.neteaseProvider
+            : platform === "qq"
+              ? options.qqProvider
+              : platform === "kugou"
+                ? options.kugouProvider
+                : platform === "jellyfin"
+                  ? options.jellyfinProvider
+                  : null;
+        return (await provider?.getPlaylistDetail?.(playlistId)) ?? null;
+      } catch {
+        return null;
+      }
+    },
+  });
+  app.use("/api/favorites", requireNotGuest, createFavoritesRouter(options.database, logger, favoriteHealer));
   // The caller's own music login, per platform (#164 + #164 follow-up). Guests
   // share one anonymous identity, so they cannot link an account.
   app.use(
