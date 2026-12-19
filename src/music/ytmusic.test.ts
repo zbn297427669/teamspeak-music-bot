@@ -58,6 +58,7 @@ import {
   configureYouTubeSource,
   resetYouTubeSourceConfig,
   resetYtDlpAvailabilityCache,
+  resetYtAudioUrlCache,
 } from "./ytdlp.js";
 import type { YtDlpEntry } from "./ytdlp.js";
 
@@ -68,6 +69,8 @@ beforeEach(() => {
   h.next = { stdout: "", stderr: "", error: null };
   resetYouTubeSourceConfig();
   resetYtDlpAvailabilityCache();
+  // 【体验修复 D】取流缓存是模块级的：每个用例前清空，避免跨用例命中。
+  resetYtAudioUrlCache();
   tmpDir = mkdtempSync(join(tmpdir(), "tsmb-ytm-"));
 });
 
@@ -302,6 +305,9 @@ describe("YtmusicProvider.getSongUrl — 复用 YouTube 解析", () => {
     await new YouTubeProvider().getSongUrl("sameVideoId1");
     const ytArgs = [...h.calls[0].args];
     h.calls.length = 0;
+    // 清掉上一次解析写入的取流缓存——否则第二次调用命中缓存、根本不起
+    // yt-dlp，比较不到参数（缓存行为本身另有专门用例覆盖）。
+    resetYtAudioUrlCache();
     await new YtmusicProvider().getSongUrl("sameVideoId1");
     expect(h.calls[0].args).toEqual(ytArgs);
   });
@@ -369,10 +375,59 @@ describe("YtmusicProvider — 元数据与空实现", () => {
     expect(await new YtmusicProvider().getSongDetail("x")).toBeNull();
   });
 
-  it("getPlaylistSongs 恒空（v1 不做 YTM 原生歌单，上游 #14591）", async () => {
-    const songs = await new YtmusicProvider().getPlaylistSongs("VLPL-abcdefgh");
-    expect(songs).toEqual([]);
-    expect(h.calls.length).toBe(0); // 连子进程都不起
+  it("【体验修复 C】getPlaylistSongs 委托共享展开：platform=ytmusic、封面来自 thumbnails", async () => {
+    h.next.stdout =
+      ndjson([
+        {
+          id: "vpBYwcf1p9I",
+          title: "First",
+          _type: "url",
+          duration: 100,
+          thumbnails: [
+            { url: "https://i.ytimg.com/vi/vpBYwcf1p9I/default.jpg", width: 120, height: 90 },
+            { url: "https://i.ytimg.com/vi/vpBYwcf1p9I/hqdefault.jpg", width: 480, height: 360 },
+          ],
+          playlist_title: "PL Title",
+          playlist_count: 1,
+        },
+      ]) + "\n";
+    const songs = await new YtmusicProvider().getPlaylistSongs("PLwUNvBOxUWrGmsycbYT7PmpAKV6EhvdXj");
+    // 与 YouTubeProvider 同一条展开命令（格式串只留一份，见 ytdlp.test.ts）。
+    expect(h.calls[0].args[0]).toBe("https://www.youtube.com/playlist?list=PLwUNvBOxUWrGmsycbYT7PmpAKV6EhvdXj");
+    expect(h.calls[0].args).toContain("--flat-playlist");
+    expect(songs).toHaveLength(1);
+    expect(songs[0]).toMatchObject({
+      id: "vpBYwcf1p9I",
+      name: "First",
+      platform: "ytmusic",
+      album: "YouTube Music",
+      coverUrl: "https://i.ytimg.com/vi/vpBYwcf1p9I/hqdefault.jpg",
+    });
+  });
+
+  it("【体验修复 C】展开失败（YTM 原生 L 前缀等 yt-dlp 拉不动）→ []，不 throw", async () => {
+    h.next.error = new Error("Requested format is not available");
+    expect(await new YtmusicProvider().getPlaylistSongs("LMabcdefgh")).toEqual([]);
+  });
+
+  it("【体验修复 B】getPlaylistDetail 委托共享 helper：playlist_title + 首曲封面", async () => {
+    h.next.stdout =
+      JSON.stringify({
+        id: "vpBYwcf1p9I",
+        title: "First",
+        thumbnails: [{ url: "https://i.ytimg.com/vi/vpBYwcf1p9I/hqdefault.jpg", width: 480, height: 360 }],
+        playlist_title: "xQc Playlist (Updated May 2026)",
+        playlist_count: 137,
+      }) + "\n";
+    const detail = await new YtmusicProvider().getPlaylistDetail("PLwUNvBOxUWrGmsycbYT7PmpAKV6EhvdXj");
+    expect(h.calls[0].args).toContain("--playlist-items");
+    expect(detail).toEqual({
+      id: "PLwUNvBOxUWrGmsycbYT7PmpAKV6EhvdXj",
+      name: "xQc Playlist (Updated May 2026)",
+      description: "",
+      coverUrl: "https://i.ytimg.com/vi/vpBYwcf1p9I/hqdefault.jpg",
+      songCount: 137,
+    });
   });
 
   it("getAuthStatus 共用 yt-dlp 可用性检测", async () => {

@@ -110,8 +110,10 @@ export interface PlaylistRef {
   platform: "netease" | "qq" | "youtube";
 }
 
-/** Drop the [URL]…[/URL] BBCode the TeamSpeak client wraps around pasted links. */
-function stripUrlBBCode(text: string): string {
+/** Drop the [URL]…[/URL] BBCode the TeamSpeak client wraps around pasted links.
+ *  Exported so the web import resolver can reuse the exact same stripping
+ *  before host checks (parsePlaylistRef's behavior is unchanged). */
+export function stripUrlBBCode(text: string): string {
   return text.replace(/\[\/?url(?:=[^\]]*)?\]/gi, " ");
 }
 

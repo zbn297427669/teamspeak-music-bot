@@ -185,6 +185,11 @@ export const usePlayerStore = defineStore('player', {
     // to a global Toast. Bumped `id` triggers re-render of the same message.
     notification: null as { id: number; message: string; type: 'error' | 'info' } | null,
 
+    // 【体验修复 D】正在解析取流的歌曲键（`platform:id`）：YouTube/YTM 单首
+    // 取流实测 ~12s，被点的卡片要显示加载态。纯视觉标记——不阻塞任何其他
+    // 操作（别的歌照点、队列照切）。响应回来（成功/失败）即清除。
+    pendingSongKeys: [] as string[],
+
     // Bilibili 多P分P选择弹窗状态
     biliPartModal: {
       open: false,
@@ -512,6 +517,34 @@ export const usePlayerStore = defineStore('player', {
       this.notification = { id: Date.now(), message, type };
     },
 
+    /** 解析中标记的歌曲键：platform:id（跨源同 id 不互串）。 */
+    _pendingSongKey(song: Song): string {
+      return `${song.platform}:${song.id}`;
+    },
+
+    isSongPending(song: Song): boolean {
+      return this.pendingSongKeys.includes(this._pendingSongKey(song));
+    },
+
+    /**
+     * 【体验修复 D】点歌进入解析前：标记卡片加载态；YouTube / YouTube Music
+     * 曲目按 playArtist 的先例发一次 toast（单首取流实测 ~12s，用户需要
+     * 知道不是卡死）。仅视觉 + 提示，不阻塞其他操作。
+     */
+    _markSongPending(song: Song): void {
+      const key = this._pendingSongKey(song);
+      if (this.pendingSongKeys.includes(key)) return;
+      this.pendingSongKeys = [...this.pendingSongKeys, key];
+      if (song.platform === 'youtube' || song.platform === 'ytmusic') {
+        this.notify('正在解析 YouTube 音源，约需十几秒…', 'info');
+      }
+    },
+
+    _unmarkSongPending(song: Song): void {
+      const key = this._pendingSongKey(song);
+      this.pendingSongKeys = this.pendingSongKeys.filter((k) => k !== key);
+    },
+
     /**
      * 检查 B站视频是否为多P，若为多P则弹窗询问，单P则直接修正时长并继续
      */
@@ -581,14 +614,21 @@ export const usePlayerStore = defineStore('player', {
         const handled = await this.checkBilibiliMultiPart(song, 'play');
         if (handled) return;
       }
-      // Guests use the non-destructive "play now" (insert-next + skip) so they
-      // can't wipe everyone else's queue; members/admins keep the normal behavior.
-      const endpoint = useSession().isGuest.value ? 'play-now-song' : 'play-song';
-      const res = await axios.post(`/api/player/${botId}/${endpoint}`, { song });
-      if (res.data?.ok === false && res.data?.message) {
-        this.notify(res.data.message, 'error');
+      // 【体验修复 D】取流可能 ~12s：卡片加载态 + （YT 系）一次 toast。
+      // finally 清除——成功 / 失败 / 网络异常都不留悬挂标记。
+      this._markSongPending(song);
+      try {
+        // Guests use the non-destructive "play now" (insert-next + skip) so they
+        // can't wipe everyone else's queue; members/admins keep the normal behavior.
+        const endpoint = useSession().isGuest.value ? 'play-now-song' : 'play-song';
+        const res = await axios.post(`/api/player/${botId}/${endpoint}`, { song });
+        if (res.data?.ok === false && res.data?.message) {
+          this.notify(res.data.message, 'error');
+        }
+        if (res.data?.ok === true) void this.syncElapsed(botId);
+      } finally {
+        this._unmarkSongPending(song);
       }
-      if (res.data?.ok === true) void this.syncElapsed(botId);
     },
 
     async playNextSong(song: Song, skipPartCheck = false) {
@@ -597,12 +637,17 @@ export const usePlayerStore = defineStore('player', {
         const handled = await this.checkBilibiliMultiPart(song, 'playNext');
         if (handled) return;
       }
-      const res = await axios.post(`/api/player/${this.activeBotId}/play-next-song`, { song });
-      if (res.data?.message) {
-        this.notify(res.data.message, res.data.ok === false ? 'error' : 'info');
+      this._markSongPending(song);
+      try {
+        const res = await axios.post(`/api/player/${this.activeBotId}/play-next-song`, { song });
+        if (res.data?.message) {
+          this.notify(res.data.message, res.data.ok === false ? 'error' : 'info');
+        }
+        // Refresh queue so the inserted item shows up in the side panel
+        this.fetchQueue();
+      } finally {
+        this._unmarkSongPending(song);
       }
-      // Refresh queue so the inserted item shows up in the side panel
-      this.fetchQueue();
     },
 
     async addToQueue(query: string, platform = 'netease') {

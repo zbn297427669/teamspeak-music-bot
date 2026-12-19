@@ -56,6 +56,7 @@ import {
   YouTubeProvider,
   configureYouTubeSource,
   resetYouTubeSourceConfig,
+  resetYtAudioUrlCache,
 } from "./youtube.js";
 
 let tmpDir: string;
@@ -64,6 +65,8 @@ beforeEach(() => {
   h.calls.length = 0;
   h.next = { stdout: "", stderr: "", error: null };
   resetYouTubeSourceConfig();
+  // 【体验修复 D】取流缓存是模块级的：每个用例前清空，避免跨用例命中。
+  resetYtAudioUrlCache();
   tmpDir = mkdtempSync(join(tmpdir(), "tsmb-yt-"));
 });
 
@@ -223,5 +226,51 @@ describe("YouTubeProvider.getSongUrl — requireProxy 标记", () => {
   it("解析失败返回 null（不 throw）", async () => {
     h.next.error = new Error("Sign in to confirm you are not a bot");
     expect(await new YouTubeProvider().getSongUrl("abc")).toBeNull();
+  });
+});
+
+describe("YouTubeProvider — 歌单展开 / 元数据委托共享 helper（体验修复 A/B）", () => {
+  it("getPlaylistSongs 走共享平铺展开：platform=youtube、封面来自 thumbnails", async () => {
+    h.next.stdout = [
+      JSON.stringify({
+        id: "v1",
+        title: "First",
+        duration: 100,
+        thumbnails: [{ url: "https://i.ytimg.com/vi/v1/hqdefault.jpg", width: 480, height: 360 }],
+      }),
+      JSON.stringify({ id: "v2", title: "Second", thumbnail: "https://legacy/c2.jpg" }),
+    ].join("\n") + "\n";
+    const songs = await new YouTubeProvider().getPlaylistSongs("PLabc");
+    expect(h.calls[0].args[0]).toBe("https://www.youtube.com/playlist?list=PLabc");
+    expect(h.calls[0].args).toContain("--flat-playlist");
+    expect(songs).toHaveLength(2);
+    expect(songs[0]).toMatchObject({ id: "v1", platform: "youtube", coverUrl: "https://i.ytimg.com/vi/v1/hqdefault.jpg" });
+    // 旧单数字段仍兼容（回落路径）。
+    expect(songs[1].coverUrl).toBe("https://legacy/c2.jpg");
+  });
+
+  it("getPlaylistDetail 返回 playlist_title / 首曲封面 / playlist_count", async () => {
+    h.next.stdout =
+      JSON.stringify({
+        id: "v1",
+        title: "First",
+        thumbnails: [{ url: "https://i.ytimg.com/vi/v1/hqdefault.jpg", width: 480, height: 360 }],
+        playlist_title: "My YouTube Playlist",
+        playlist_count: 42,
+      }) + "\n";
+    const detail = await new YouTubeProvider().getPlaylistDetail("PLabc");
+    expect(h.calls[0].args).toContain("--playlist-items");
+    expect(detail).toEqual({
+      id: "PLabc",
+      name: "My YouTube Playlist",
+      description: "",
+      coverUrl: "https://i.ytimg.com/vi/v1/hqdefault.jpg",
+      songCount: 42,
+    });
+  });
+
+  it("getPlaylistDetail 失败 → null（导入预览按无元数据降级，不拖垮展开）", async () => {
+    h.next.error = new Error("boom");
+    expect(await new YouTubeProvider().getPlaylistDetail("PLbad")).toBeNull();
   });
 });

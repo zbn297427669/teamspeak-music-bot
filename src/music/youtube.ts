@@ -7,6 +7,7 @@ import type {
   SongWithUrl,
   SongUrlResult,
   Playlist,
+  PlaylistDetail,
   Album,
   SearchResult,
   LyricLine,
@@ -23,6 +24,8 @@ import {
   ytEntryToSong,
   resolveYtAudioUrl,
   fetchYtVideoEntry,
+  expandYtPlaylistSongs,
+  fetchYtPlaylistDetail,
   type YtDlpEntry,
 } from "./ytdlp.js";
 
@@ -35,6 +38,7 @@ export {
   resetYtDlpAvailabilityCache,
   configureYouTubeSource,
   resetYouTubeSourceConfig,
+  resetYtAudioUrlCache,
 } from "./ytdlp.js";
 
 const execFileAsync = promisify(execFile);
@@ -92,22 +96,16 @@ export class YouTubeProvider implements MusicProvider {
   }
 
   async getPlaylistSongs(playlistId: string): Promise<Song[]> {
-    try {
-      const url = playlistId.startsWith("http")
-        ? playlistId
-        : `https://www.youtube.com/playlist?list=${playlistId}`;
-      const raw = await runYtDlp([
-        url,
-        "--dump-json",
-        "--flat-playlist",
-        "--no-warnings",
-        "--quiet",
-      ], 60_000);
-      const lines = raw.trim().split("\n").filter(Boolean);
-      return lines.map((line) => ytEntryToSong(JSON.parse(line) as YtDlpEntry, "youtube"));
-    } catch {
-      return [];
-    }
+    // 共享展开逻辑（ytdlp.ts）：YTM 源委托同一段，格式串只留一份。
+    return expandYtPlaylistSongs(playlistId, "youtube");
+  }
+
+  /**
+   * 【本地新增 B】歌单元数据（名称 / 封面）：轻量 yt-dlp 调用只取第一条，
+   * name = playlist_title、coverUrl = 首曲封面（形状对齐 netease/qq 的实现）。
+   */
+  async getPlaylistDetail(playlistId: string): Promise<PlaylistDetail | null> {
+    return fetchYtPlaylistDetail(playlistId);
   }
 
   async getRecommendPlaylists(): Promise<Playlist[]> {

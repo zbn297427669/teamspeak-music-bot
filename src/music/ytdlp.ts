@@ -17,7 +17,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { normalizeProxyUrl } from "../net/proxy.js";
-import type { Song } from "./provider.js";
+import type { Song, PlaylistDetail } from "./provider.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -137,17 +137,74 @@ export async function runYtDlp(args: string[], timeoutMs = 30_000): Promise<stri
   return stdout;
 }
 
+/** --flat-playlist --dump-json 条目里的缩略图档（i.ytimg.com 签名 URL）。 */
+export interface YtThumbnail {
+  url?: string;
+  width?: number;
+  height?: number;
+  id?: string;
+  resolution?: string;
+}
+
 export interface YtDlpEntry {
   id: string;
   title: string;
   uploader?: string;
   channel?: string;
   duration?: number;
+  duration_string?: string;
+  /** 旧单数字段（部分元数据路径仍用）；平铺数据走 thumbnails 数组。 */
   thumbnail?: string;
+  /**
+   * 【本地修复 A】平铺展开（--flat-playlist --dump-json）的真实封面字段：
+   * 数组、按尺寸升序，最后一张通常最大（实测 336x188，i.ytimg.com 签名 URL）。
+   * 上一版只读单数 thumbnail —— 字段对不上，YouTube / YTM 源封面全空。
+   */
+  thumbnails?: YtThumbnail[];
   webpage_url?: string;
   url?: string;
   entries?: YtDlpEntry[];
   _type?: string;
+  /** 平铺歌单条目携带的歌单元数据（所有条目同值）。 */
+  playlist_title?: string;
+  playlist_count?: number;
+  playlist_id?: string;
+}
+
+/** YouTube 视频 ID 形态（11 位 [A-Za-z0-9_-]）——拼封面 URL 前的形态把关。 */
+const YT_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+/**
+ * 条目的封面 URL，三级回落：
+ *  1. thumbnails 数组存在时取尺寸最大那张（width*height 打分，平铺数据里
+ *     通常就是最后一张）——歌单展开的实测形态；
+ *  2. 旧单数字段 thumbnail（部分元数据路径仍用）；
+ *  3. 都没有但 id 是 11 位视频 ID 形态 → 拼 i.ytimg.com hqdefault 静态图。
+ *     实测（2026-12-19）：YTM / YouTube **搜索**的平铺条目根本不带任何
+ *     thumbnail 字段（keys 里没有 thumbnails / thumbnail），只有歌单展开
+ *     的条目带——第 3 级就是给搜索条目补封面。hqdefault 无需签名、
+ *     国内直连可达（http 200 实测），前端 <img> 直接用。
+ * 全部落空 → ""。
+ */
+export function ytEntryThumbnailUrl(entry: YtDlpEntry): string {
+  const thumbs = Array.isArray(entry.thumbnails) ? entry.thumbnails : [];
+  let best = "";
+  let bestScore = -1;
+  for (const t of thumbs) {
+    const url = typeof t?.url === "string" ? t.url.trim() : "";
+    if (!url) continue;
+    const score = (Number(t.width) || 0) * (Number(t.height) || 0);
+    if (score > bestScore) {
+      best = url;
+      bestScore = score;
+    }
+  }
+  if (best) return best;
+  const legacy = typeof entry.thumbnail === "string" ? entry.thumbnail : "";
+  if (legacy) return legacy;
+  const id = typeof entry.id === "string" ? entry.id : "";
+  if (YT_VIDEO_ID_RE.test(id)) return `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  return "";
 }
 
 /** yt-dlp 条目 → Song。platform 决定标签（youtube / ytmusic 各自的显示名）。 */
@@ -159,7 +216,7 @@ export function ytEntryToSong(entry: YtDlpEntry, platform: "youtube" | "ytmusic"
     artist: entry.uploader ?? entry.channel ?? label,
     album: label,
     duration: Math.round(entry.duration ?? 0),
-    coverUrl: entry.thumbnail ?? "",
+    coverUrl: ytEntryThumbnailUrl(entry),
     platform,
   };
 }
@@ -177,8 +234,28 @@ export function ytWatchUrl(videoId: string): string {
  * 共享音频流解析：watch URL + `-f bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio`
  * `--get-url`。成功返回 googlevideo 流地址，失败（含 yt-dlp 缺失 / 风控）返回 null。
  * 调用方（两个 provider 的 getSongUrl）负责补 requireProxy: true。
+ *
+ * 【本地新增 D】进程内 URL 缓存（id → {url, cachedAt}，TTL 30 分钟）：
+ * 单首 YTM/YouTube 歌曲取流实测 ~12s（yt-dlp 经代理+cookie），重播 / 切歌 /
+ * 同曲再点走缓存秒开。失败不缓存（下次重试）；命中直接返回、跳过 yt-dlp
+ * 子进程。googlevideo 签名 URL 本身有有效期，30 分钟 TTL 内实测仍可播。
  */
+export const YT_AUDIO_URL_CACHE_TTL_MS = 30 * 60 * 1000;
+
+const ytAudioUrlCache = new Map<string, { url: string; cachedAt: number }>();
+
+/** 清空取流缓存（测试隔离用）。 */
+export function resetYtAudioUrlCache(): void {
+  ytAudioUrlCache.clear();
+}
+
 export async function resolveYtAudioUrl(videoId: string): Promise<string | null> {
+  const hit = ytAudioUrlCache.get(videoId);
+  if (hit) {
+    if (Date.now() - hit.cachedAt < YT_AUDIO_URL_CACHE_TTL_MS) return hit.url;
+    // 过期条目顺手清掉（命中即续用，未命中不主动全表扫）。
+    ytAudioUrlCache.delete(videoId);
+  }
   try {
     const raw = await runYtDlp([
       ytWatchUrl(videoId),
@@ -189,8 +266,11 @@ export async function resolveYtAudioUrl(videoId: string): Promise<string | null>
       "--quiet",
     ], 45_000);
     const audioUrl = raw.trim().split("\n")[0];
-    return audioUrl || null;
+    if (!audioUrl) return null;
+    ytAudioUrlCache.set(videoId, { url: audioUrl, cachedAt: Date.now() });
+    return audioUrl;
   } catch {
+    // 失败不缓存：下一次点同一首仍会真解析（风控 / 代理抖动是暂时状态）。
     return null;
   }
 }
@@ -200,6 +280,81 @@ export async function fetchYtVideoEntry(videoId: string): Promise<YtDlpEntry | n
   try {
     const raw = await runYtDlp([ytWatchUrl(videoId), "--dump-json", "--no-warnings", "--quiet"]);
     return JSON.parse(raw.trim()) as YtDlpEntry;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 歌单展开 / 歌单元数据（【本地新增 B/C】）：YouTube 与 YTM 共用。
+//
+// YTM 歌单与 YouTube 共用 list id 与视频 ID（导入的 music.youtube.com/playlist
+// 链接展开走同一条 yt-dlp 路），所以展开逻辑抽到这里、格式串只留一份；
+// 两个 provider 的 getPlaylistSongs / getPlaylistDetail 都委托过来。
+// ---------------------------------------------------------------------------
+
+/** 平铺歌单展开的共享参数（YouTube / YTM 同一条命令形态）。 */
+const YT_FLAT_PLAYLIST_ARGS = ["--flat-playlist", "--dump-json", "--no-warnings", "--quiet"];
+
+/** 歌单 ID 或完整链接 → 展开用的歌单页 URL（裸 id 补成 www.youtube.com 形态）。 */
+export function ytPlaylistUrl(playlistIdOrUrl: string): string {
+  return playlistIdOrUrl.startsWith("http")
+    ? playlistIdOrUrl
+    : `https://www.youtube.com/playlist?list=${playlistIdOrUrl}`;
+}
+
+/** 从裸 id 或完整链接里提取 list id（detail 返回的 id 字段用）。 */
+export function ytPlaylistIdFrom(playlistIdOrUrl: string): string {
+  if (!playlistIdOrUrl.startsWith("http")) return playlistIdOrUrl;
+  try {
+    return new URL(playlistIdOrUrl).searchParams.get("list") ?? playlistIdOrUrl;
+  } catch {
+    return playlistIdOrUrl;
+  }
+}
+
+/**
+ * 共享歌单展开：平铺拉全列表 → Song[]。失败 / 空列表一律 []，永不 throw
+ * （调用方按「歌单为空」处理）。platform 只影响 Song.platform / album 标签。
+ */
+export async function expandYtPlaylistSongs(
+  playlistIdOrUrl: string,
+  platform: "youtube" | "ytmusic",
+  timeoutMs = 60_000,
+): Promise<Song[]> {
+  try {
+    const raw = await runYtDlp([ytPlaylistUrl(playlistIdOrUrl), ...YT_FLAT_PLAYLIST_ARGS], timeoutMs);
+    const lines = raw.trim().split("\n").filter(Boolean);
+    return lines.map((line) => ytEntryToSong(JSON.parse(line) as YtDlpEntry, platform));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 共享歌单元数据（名称 / 封面）：`--playlist-items 1` 只取第一条，轻量。
+ * name = 条目的 playlist_title（平铺数据里每个条目都带、同值），coverUrl =
+ * 首曲封面（歌单级封面 yt-dlp 平铺数据里没有独立来源），songCount =
+ * playlist_count。失败 / 无 playlist_title 返回 null（不 throw）。
+ */
+export async function fetchYtPlaylistDetail(playlistIdOrUrl: string): Promise<PlaylistDetail | null> {
+  try {
+    const raw = await runYtDlp(
+      [ytPlaylistUrl(playlistIdOrUrl), "--playlist-items", "1", ...YT_FLAT_PLAYLIST_ARGS],
+      45_000,
+    );
+    const firstLine = raw.trim().split("\n").find(Boolean);
+    if (!firstLine) return null;
+    const entry = JSON.parse(firstLine) as YtDlpEntry;
+    const name = typeof entry.playlist_title === "string" ? entry.playlist_title.trim() : "";
+    if (!name) return null;
+    return {
+      id: ytPlaylistIdFrom(playlistIdOrUrl),
+      name,
+      description: "",
+      coverUrl: ytEntryThumbnailUrl(entry),
+      songCount: typeof entry.playlist_count === "number" ? entry.playlist_count : 0,
+    };
   } catch {
     return null;
   }
