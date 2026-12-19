@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import axios, { AxiosError } from "axios";
 import { BotProfileManager } from "./profile.js";
 import { TS6HttpQuery } from "../ts-protocol/http-query.js";
 import type { TS3Client } from "../ts-protocol/client.js";
@@ -432,5 +433,214 @@ describe("BotProfileManager checked TS6 profile lifecycle", () => {
     pm.onConnect();
     await pm.onSongChange(null);
     expect(commands).toHaveLength(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 【本地新增】封面下载容错（downloadImage 三层：直连重试 → 代理兜底 → 静默降级）。
+// spy 真 axios 的 get（profile.ts 调用时才取属性，spy 生效）；错误用真 AxiosError
+// 构造，isAxiosError / response.status 判定与线上一致。退避走 fake timers。
+// ---------------------------------------------------------------------------
+
+describe("BotProfileManager cover download resilience (本地新增)", () => {
+  /** 部署实测的故障形态：i.ytimg.com hqdefault + sqp 参数（thumbnailUrl 不改写它）。 */
+  const YT_COVER =
+    "https://i.ytimg.com/vi/BpP6Lid7c48/hqdefault.jpg?sqp=-oaymwE&rs=AOn4CLA";
+  const IMG_BYTES = new Uint8Array([1, 2, 3, 4]);
+  const IMG_BUF = Buffer.from(IMG_BYTES);
+  const respOk = () => ({ data: IMG_BYTES.slice().buffer });
+
+  let ts: ReturnType<typeof makeMockTs>;
+  let logger: any;
+
+  beforeEach(() => {
+    ts = makeMockTs();
+    logger = {
+      child: () => logger,
+      info: vi.fn(),
+      debug: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function makePm(getCoverProxy?: () => string) {
+    return new BotProfileManager(ts as any, logger, cfgOn, "Bot", getCoverProxy);
+  }
+
+  /** 无响应的连接层错误（ECONNRESET / 超时 / DNS 等）。 */
+  function netErr(code: string) {
+    return new AxiosError(`mock ${code}`, code);
+  }
+  /** 带 HTTP 响应的错误。 */
+  function httpErr(status: number) {
+    return new AxiosError(
+      `Request failed with status code ${status}`,
+      status >= 500 ? "ERR_BAD_RESPONSE" : "ERR_BAD_REQUEST",
+      undefined,
+      undefined,
+      { status, statusText: "", headers: {}, config: {}, data: "" } as any,
+    );
+  }
+
+  const useFakeBackoff = () =>
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+  it("首发即成功：一次请求、不带 proxy、零 warn（成功路径与旧行为一致）", async () => {
+    const get = vi.spyOn(axios, "get").mockResolvedValue(respOk() as any);
+    const buf = await (makePm() as any).downloadImage(YT_COVER);
+    expect(buf?.equals(IMG_BUF)).toBe(true);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get.mock.calls[0][0]).toBe(YT_COVER);
+    expect((get.mock.calls[0][1] as any).proxy).toBeUndefined();
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("直连 ECONNRESET 重试 1 次即成功：最多 2 次请求、全程零 warn", async () => {
+    useFakeBackoff();
+    const get = vi.spyOn(axios, "get");
+    get.mockRejectedValueOnce(netErr("ECONNRESET"));
+    get.mockResolvedValueOnce(respOk() as any);
+    // 配了代理也不该用上——直连重试就成功了。
+    const p = (makePm(() => "http://127.0.0.1:7897") as any).downloadImage(YT_COVER);
+    await vi.advanceTimersByTimeAsync(300); // 第 1 次退避
+    expect((await p)?.equals(IMG_BUF)).toBe(true);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get.mock.calls.every((c: any[]) => (c[1] as any).proxy === undefined)).toBe(true);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("5xx 也按可重试处理（与网络错同口径）", async () => {
+    useFakeBackoff();
+    const get = vi.spyOn(axios, "get");
+    get.mockRejectedValueOnce(httpErr(503));
+    get.mockResolvedValueOnce(respOk() as any);
+    const p = (makePm() as any).downloadImage(YT_COVER);
+    await vi.advanceTimersByTimeAsync(300);
+    expect((await p)?.equals(IMG_BUF)).toBe(true);
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("直连 3 次全失败且未配代理 → null，恰好一条 warn，无第 4 次请求", async () => {
+    useFakeBackoff();
+    const get = vi.spyOn(axios, "get").mockImplementation(async () => {
+      throw netErr("ECONNRESET");
+    });
+    const p = (makePm() as any).downloadImage(YT_COVER);
+    await vi.advanceTimersByTimeAsync(1200); // 300 + 900 两次退避
+    await expect(p).resolves.toBeNull();
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn.mock.calls[0][1]).toContain("Failed to download cover image");
+  });
+
+  it("直连全失败 + 已配 youtubeProxy → 第 4 次经代理成功（proxy 只挂这一次请求）", async () => {
+    useFakeBackoff();
+    const get = vi.spyOn(axios, "get");
+    get.mockRejectedValueOnce(netErr("ECONNRESET"));
+    get.mockRejectedValueOnce(netErr("ETIMEDOUT"));
+    get.mockRejectedValueOnce(netErr("ECONNRESET"));
+    get.mockResolvedValueOnce(respOk() as any);
+    const p = (makePm(() => "http://127.0.0.1:7897") as any).downloadImage(YT_COVER);
+    await vi.advanceTimersByTimeAsync(1200);
+    expect((await p)?.equals(IMG_BUF)).toBe(true);
+    expect(get).toHaveBeenCalledTimes(4);
+    // 前 3 次直连请求不带 proxy；第 4 次带且只带这一次。
+    for (let i = 0; i < 3; i++) {
+      expect((get.mock.calls[i][1] as any).proxy).toBeUndefined();
+    }
+    expect((get.mock.calls[3][1] as any).proxy).toEqual({ host: "127.0.0.1", port: 7897 });
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("连代理兜底也失败 → null，恰好一条 warn（viaProxy 标记），不抛", async () => {
+    useFakeBackoff();
+    const get = vi.spyOn(axios, "get").mockImplementation(async () => {
+      throw netErr("ECONNRESET");
+    });
+    const p = (makePm(() => "http://127.0.0.1:7897") as any).downloadImage(YT_COVER);
+    await vi.advanceTimersByTimeAsync(1200);
+    await expect(p).resolves.toBeNull();
+    expect(get).toHaveBeenCalledTimes(4);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect((logger.warn.mock.calls[0][0] as any).viaProxy).toBe(true);
+    expect((logger.warn.mock.calls[0][0] as any).attempts).toBe(4);
+  });
+
+  it("4xx 是确定性失败：只请求 1 次，不重试也不走代理", async () => {
+    const get = vi.spyOn(axios, "get").mockImplementation(async () => {
+      throw httpErr(404);
+    });
+    const buf = await (makePm(() => "http://127.0.0.1:7897") as any).downloadImage(YT_COVER);
+    expect(buf).toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("非法代理值（socks5）按没配处理：不发代理请求", async () => {
+    useFakeBackoff();
+    const get = vi.spyOn(axios, "get").mockImplementation(async () => {
+      throw netErr("ECONNRESET");
+    });
+    const p = (makePm(() => "socks5://127.0.0.1:1") as any).downloadImage(YT_COVER);
+    await vi.advanceTimersByTimeAsync(1200);
+    await expect(p).resolves.toBeNull();
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it("https 代理与带账号代理转成 axios proxy 选项（口径同 parseProxyUrl）", async () => {
+    useFakeBackoff();
+    const get = vi.spyOn(axios, "get");
+    for (let i = 0; i < 3; i++) get.mockRejectedValueOnce(netErr("ECONNRESET"));
+    get.mockResolvedValueOnce(respOk() as any);
+    const p = (makePm(() => "https://user:pass@proxy.example.com:8443") as any)
+      .downloadImage(YT_COVER);
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await p).not.toBeNull();
+    expect((get.mock.calls[3][1] as any).proxy).toEqual({
+      host: "proxy.example.com",
+      port: 8443,
+      protocol: "https",
+      auth: { username: "user", password: "pass" },
+    });
+  });
+
+  it("onSongChange 全链路：直连全断 → 代理兜底成功 → 头像照常上传", async () => {
+    useFakeBackoff();
+    const get = vi.spyOn(axios, "get");
+    for (let i = 0; i < 3; i++) get.mockRejectedValueOnce(netErr("ECONNRESET"));
+    get.mockResolvedValueOnce(respOk() as any);
+    const pm = makePm(() => "http://127.0.0.1:7897");
+    const song: QueuedSong = {
+      ...fakeSong,
+      platform: "youtube",
+      coverUrl: YT_COVER,
+    };
+    const change = pm.onSongChange(song);
+    await vi.advanceTimersByTimeAsync(1200);
+    await change;
+    expect(get).toHaveBeenCalledTimes(4);
+    expect((get.mock.calls[3][1] as any).proxy).toEqual({ host: "127.0.0.1", port: 7897 });
+    expect(ts.uploadCalls).toHaveLength(1);
+    expect(ts.uploadCalls[0].equals(IMG_BUF)).toBe(true);
+  });
+
+  it("onSongChange 全失败：静默降级——不上传、不抛、只一条 warn（旧头像保持）", async () => {
+    useFakeBackoff();
+    const get = vi.spyOn(axios, "get").mockImplementation(async () => {
+      throw netErr("ECONNRESET");
+    });
+    const pm = makePm();
+    const change = pm.onSongChange({ ...fakeSong, platform: "youtube", coverUrl: YT_COVER });
+    await vi.advanceTimersByTimeAsync(1200);
+    await expect(change).resolves.toBeUndefined();
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(ts.uploadCalls).toHaveLength(0);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
   });
 });

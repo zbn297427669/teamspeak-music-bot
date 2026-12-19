@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
-import axios from "axios";
+import axios, { type AxiosProxyConfig } from "axios";
+import { parseProxyUrl } from "../net/proxy.js";
 import { TS3Client, escapeTS3 } from "../ts-protocol/client.js";
 import { HttpQueryError } from "../ts-protocol/http-query.js";
 import type { ProfileConfig } from "../data/database.js";
@@ -12,6 +13,31 @@ const TS3_NICKNAME_MAX = 30;
 const AVATAR_MAX_BYTES = 200 * 1024;
 /** Timeout for file-transfer operations (upload / delete). */
 const FILE_TRANSFER_TIMEOUT_MS = 6000;
+/** 封面下载单次尝试超时（ms）——与历史行为一致。 */
+const COVER_DOWNLOAD_TIMEOUT_MS = 8000;
+/**
+ * 【本地新增】封面直连失败后的重试退避（ms）：第 1 次重试等 300ms、第 2 次
+ * 等 900ms（共 1 次首发 + 2 次重试）。实测故障形态是 i.ytimg.com 间歇
+ * ECONNRESET（即时失败），短退避足以跨过重置窗口；封面下载整体在后台
+ * （onSongChange 由 syncProfileToSong fire-and-forget），不阻塞播放。
+ */
+const COVER_RETRY_BACKOFF_MS = [300, 900] as const;
+
+/**
+ * 【本地新增】封面下载失败是否值得重试 / 走代理兜底：
+ *  - 有 HTTP 响应：仅 5xx（CDN 瞬时抖动）值得再来；4xx（资源不存在 / 拒绝
+ *    访问）是确定性失败，重试与换代理都无意义；
+ *  - 无响应（连接层错误：ECONNRESET / ETIMEDOUT / DNS 等，即 i.ytimg.com
+ *    实测的常见间歇故障，含 axios 超时）：可重试；唯一例外 ERR_BAD_URL——
+ *    非法 URL 永远不会因重试变合法。
+ * 非 axios 错误（理论到不了这里）按不可重试处理，行为与旧版一致。
+ */
+function isTransientCoverError(err: unknown): boolean {
+  if (!axios.isAxiosError(err)) return false;
+  const status = err.response?.status;
+  if (typeof status === "number") return status >= 500;
+  return err.code !== "ERR_BAD_URL";
+}
 
 interface ProfileUpdateContext {
   generation: number;
@@ -66,17 +92,26 @@ export class BotProfileManager {
   private generation = 0;
   /** Channel moves supersede channel writes without cancelling avatar work. */
   private channelGeneration = 0;
+  /**
+   * 【本地新增】封面下载兜底代理 getter（config.youtubeProxy；缺席 / 空串 /
+   * 非法值 = 无代理，行为与历史一致）。getter 形态与 OpenProtocolManager 的
+   * getConfig 同理：调用时读共享 config 对象，而不是构造时快照。
+   */
+  private readonly getCoverProxy?: () => string;
 
   constructor(
     tsClient: TS3Client,
     logger: Logger,
     config: ProfileConfig,
     defaultNickname: string,
+    /** 【本地新增】封面下载兜底代理 getter（见 getCoverProxy 字段注释）。 */
+    getCoverProxy?: () => string,
   ) {
     this.tsClient = tsClient;
     this.logger = logger.child({ component: "profile" });
     this.config = { ...config };
     this.defaultNickname = defaultNickname;
+    this.getCoverProxy = getCoverProxy;
   }
 
   // --- Public API ---
@@ -602,18 +637,100 @@ export class BotProfileManager {
     return url;
   }
 
-  private async downloadImage(url: string): Promise<Buffer | null> {
+  /**
+   * 【本地新增】把 config.youtubeProxy 转成 axios 单次请求的 proxy 选项。
+   * 校验与仓库其余部分同口径（parseProxyUrl：只认 http(s)://，空 / 非法 =
+   * 无代理）。返回的对象只用于这一次封面兜底请求——不设全局 env，对
+   * 其他请求 / 其他平台（网易云 / QQ 等封面成功路径）零影响。
+   */
+  private coverProxyConfig(): AxiosProxyConfig | null {
+    const raw = this.getCoverProxy?.() ?? "";
+    const value = raw.trim();
+    if (!value || !parseProxyUrl(value)) return null;
+    let u: URL;
     try {
-      const resp = await axios.get(url, {
-        responseType: "arraybuffer",
-        timeout: 8000,
-        maxContentLength: 2 * 1024 * 1024, // 2 MB cap
-      });
-      return Buffer.from(resp.data);
-    } catch (err) {
-      this.logger.warn({ err, url }, "Failed to download cover image");
+      u = new URL(value);
+    } catch {
       return null;
     }
+    const cfg: AxiosProxyConfig = {
+      // IPv6 字面量去括号：axios 内部会按需重新加回。
+      host: u.hostname.replace(/^\[|\]$/g, ""),
+      port: u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80,
+    };
+    if (u.protocol === "https:") cfg.protocol = "https";
+    if (u.username) {
+      cfg.auth = {
+        username: decodeURIComponent(u.username),
+        password: decodeURIComponent(u.password ?? ""),
+      };
+    }
+    return cfg;
+  }
+
+  /**
+   * 封面下载（【本地增强】容错，三层）：
+   *  1. 直连：1 次首发 + 2 次重试（短退避 300/900ms）——覆盖 i.ytimg.com
+   *     实测的间歇 ECONNRESET / 超时；4xx / 非法 URL 等确定性失败不重试；
+   *  2. 直连仍失败（且失败发生在网络层）且配置了 youtubeProxy → 经代理
+   *     再试一次（proxy 选项只挂这一次请求，不设全局 env）；
+   *  3. 全部失败 → 返回 null，调用方按既有逻辑保持旧头像 / 跳过本次更新，
+   *     永不 throw、永不弹错。
+   * 日志：一次下载失败最多一条 warn（中间尝试与重试成功只 debug），不刷日志。
+   * thumbnailUrl 的 sqp 参数逻辑与本方法无关——URL 由调用方原样传入。
+   */
+  private async downloadImage(url: string): Promise<Buffer | null> {
+    const requestOpts = {
+      responseType: "arraybuffer" as const,
+      timeout: COVER_DOWNLOAD_TIMEOUT_MS,
+      maxContentLength: 2 * 1024 * 1024, // 2 MB cap
+    };
+    let attempts = 0;
+    let sawTransient = false;
+    let lastErr: unknown = null;
+
+    // 第 1 层：直连（首发 + COVER_RETRY_BACKOFF_MS.length 次重试）。
+    for (let i = 0; i <= COVER_RETRY_BACKOFF_MS.length; i++) {
+      attempts++;
+      try {
+        const resp = await axios.get(url, requestOpts);
+        if (attempts > 1) {
+          this.logger.debug({ url, attempts }, "Cover image downloaded after retry");
+        }
+        return Buffer.from(resp.data);
+      } catch (err) {
+        lastErr = err;
+        if (!isTransientCoverError(err)) break; // 确定性失败：不重试、不兜底代理
+        sawTransient = true;
+        if (i < COVER_RETRY_BACKOFF_MS.length) {
+          this.logger.debug(
+            { url, attempt: attempts, err },
+            "Cover image download failed — retrying",
+          );
+          await new Promise((resolve) => setTimeout(resolve, COVER_RETRY_BACKOFF_MS[i]));
+        }
+      }
+    }
+
+    // 第 2 层：直连仍失败（网络层故障）且配置了代理 → 经代理再试一次。
+    const proxyCfg = sawTransient ? this.coverProxyConfig() : null;
+    if (proxyCfg) {
+      attempts++;
+      try {
+        const resp = await axios.get(url, { ...requestOpts, proxy: proxyCfg });
+        this.logger.debug({ url, attempts }, "Cover image downloaded via proxy fallback");
+        return Buffer.from(resp.data);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
+    // 第 3 层：全部失败——静默降级（调用方保持旧头像 / 跳过本次更新）。
+    this.logger.warn(
+      { url, attempts, viaProxy: Boolean(proxyCfg), err: lastErr },
+      "Failed to download cover image — keeping previous avatar",
+    );
+    return null;
   }
 
   /** Race a promise against a timeout. */
